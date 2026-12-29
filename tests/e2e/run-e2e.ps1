@@ -73,7 +73,11 @@ param(
     [string] $MinisignSecKey = '',
 
     # Optional: password for the minisign secret key supplied via -MinisignSecKey.
-    [string] $MinisignPassword = ''
+    [string] $MinisignPassword = '',
+
+    # Skip the implicit 'dotnet build' of the example server when the caller
+    # (CI) has already built it in a previous step.
+    [switch] $SkipBuild
 )
 
 Set-StrictMode -Version Latest
@@ -125,7 +129,7 @@ function Start-E2EServer {
             $r = Invoke-WebRequest -Uri $readyUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
             if ($r.StatusCode -eq 200) { $ready = $true; break }
         } catch { }
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 100
     }
 
     if (-not $ready) {
@@ -221,7 +225,8 @@ function Invoke-Scenario {
         [string[]]    $ExpectLogContains    = @(),   # each substring must appear in the log file
         [string[]]    $ExpectLogNotContains = @(),   # none of these substrings may appear in the log file
         [string[]]    $ExpectLogMatches     = @(),   # each regex must match the log file
-        [string[]]    $ExtraArgs            = @()    # additional CLI args appended verbatim (e.g. --strict-verification)
+        [string[]]    $ExtraArgs            = @(),   # additional CLI args appended verbatim (e.g. --strict-verification)
+        [switch]      $NoWait                         # start the updater and return immediately; caller must Complete-Scenario
     )
 
     Write-Header "Scenario: $Name (expect exit $ExpectedExit)"
@@ -240,6 +245,7 @@ function Invoke-Scenario {
     $logFile = Join-Path $LogDir "$Name.log"
 
     $result = $null
+    $deferCleanup = $false
     try {
         if ($null -ne $PreScenario) {
             Write-Host "  Running pre-scenario hook..."
@@ -281,6 +287,26 @@ function Invoke-Scenario {
             if ($ExtraArgs.Count -gt 0) { $args += $ExtraArgs }
 
             Write-Host "  Running: $ExeName $args"
+            if ($NoWait) {
+                $proc = Start-Process `
+                    -FilePath $exePath `
+                    -ArgumentList $args `
+                    -PassThru -NoNewWindow
+                $deferCleanup = $true
+                return @{
+                    Deferred             = $true
+                    Name                 = $Name
+                    ExpectedExit         = $ExpectedExit
+                    Proc                 = $proc
+                    WorkDir              = $workDir
+                    ExePath              = $exePath
+                    LogFile              = $logFile
+                    PostScenario         = $PostScenario
+                    ExpectLogContains    = $ExpectLogContains
+                    ExpectLogNotContains = $ExpectLogNotContains
+                    ExpectLogMatches     = $ExpectLogMatches
+                }
+            }
             $proc = Start-Process `
                 -FilePath $exePath `
                 -ArgumentList $args `
@@ -289,8 +315,17 @@ function Invoke-Scenario {
 
             # ── For the SelfUpdate scenario: allow the self-updater DLL to finish ─
             if ($Name -eq 'SelfUpdate') {
-                Write-Host "  Waiting 15s for self-updater DLL to complete..."
-                Start-Sleep -Seconds 15
+                Write-Host "  Waiting for self-updater DLL to complete..."
+                $exeLeaf = [System.IO.Path]::GetFileName($exePath)
+                $deadline = (Get-Date).AddSeconds(15)
+                $seenHost = $false
+                do {
+                    $hosts = @(Get-CimInstance Win32_Process -Filter "Name = 'rundll32.exe'" -ErrorAction SilentlyContinue |
+                        Where-Object { $_.CommandLine -and ($_.CommandLine -like "*$exeLeaf*" -or $_.CommandLine -like '*PerformUpdate*') })
+                    if ($hosts.Count -gt 0) { $seenHost = $true }
+                    if ($seenHost -and $hosts.Count -eq 0) { break }
+                    Start-Sleep -Milliseconds 250
+                } while ((Get-Date) -lt $deadline)
                 # Verify the binary was restored by the DLL after Authenticode failure
                 if (-not (Test-Path $exePath)) {
                     Write-Host "  WARN: binary not found after DLL run; backup restoration may have failed."
@@ -342,6 +377,103 @@ function Invoke-Scenario {
 
             $result = @{ Name = $Name; Passed = $passed; Expected = $ExpectedExit; Got = $got; LogFailures = $logFailures }
         }
+    }
+    catch {
+        Write-Host "  FAIL  $($_.Exception.Message)"
+        $result = @{ Name = $Name; Passed = $false; Expected = $ExpectedExit; Got = $null;
+                     LogFailures = @($_.Exception.Message) }
+    }
+    finally {
+        if (-not $deferCleanup) {
+            if ($null -ne $PostScenario) {
+                Write-Host "  Running post-scenario hook..."
+                try {
+                    & $PostScenario $exePath
+                }
+                catch {
+                    Write-Host "  FAIL  post-scenario: $($_.Exception.Message)"
+                    if ($null -eq $result) {
+                        $result = @{ Name = $Name; Passed = $false; Expected = $ExpectedExit; Got = $null; LogFailures = @() }
+                    }
+                    $result.Passed = $false
+                    $result.LogFailures += $_.Exception.Message
+                }
+            }
+            Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    return $result
+}
+
+function Complete-Scenario {
+    param(
+        [Parameter(Mandatory)]
+        [hashtable] $Deferred
+    )
+
+    $Name                 = $Deferred.Name
+    $ExpectedExit         = $Deferred.ExpectedExit
+    $proc                 = $Deferred.Proc
+    $workDir              = $Deferred.WorkDir
+    $exePath              = $Deferred.ExePath
+    $logFile              = $Deferred.LogFile
+    $PostScenario         = $Deferred.PostScenario
+    $ExpectLogContains    = $Deferred.ExpectLogContains
+    $ExpectLogNotContains = $Deferred.ExpectLogNotContains
+    $ExpectLogMatches     = $Deferred.ExpectLogMatches
+
+    Write-Header "Scenario: $Name (collecting deferred result, expect exit $ExpectedExit)"
+
+    $result = $null
+    try {
+        if ($null -eq $proc) {
+            throw "Deferred scenario '$Name' has no process handle."
+        }
+        $proc.WaitForExit()
+        $got = $proc.ExitCode
+
+        $logPassed   = $true
+        $logFailures = @()
+        if ($ExpectLogContains.Count -gt 0 -or $ExpectLogNotContains.Count -gt 0 -or $ExpectLogMatches.Count -gt 0) {
+            $logContent = if (Test-Path $logFile) {
+                Get-Content $logFile -Raw -ErrorAction SilentlyContinue
+            } else { '' }
+            foreach ($substr in $ExpectLogContains) {
+                if ($logContent -notlike "*$substr*") {
+                    $logPassed = $false
+                    $logFailures += "Expected in log: '$substr'"
+                }
+            }
+            foreach ($substr in $ExpectLogNotContains) {
+                if ($logContent -like "*$substr*") {
+                    $logPassed = $false
+                    $logFailures += "NOT expected in log: '$substr'"
+                }
+            }
+            foreach ($pattern in $ExpectLogMatches) {
+                if ($logContent -notmatch $pattern) {
+                    $logPassed = $false
+                    $logFailures += "Expected log to match: '$pattern'"
+                }
+            }
+        }
+
+        $passed = ($got -eq $ExpectedExit) -and $logPassed
+        $status = if ($passed) { 'PASS' } else { 'FAIL' }
+        Write-Host "  $status  exit=$got  expected=$ExpectedExit"
+
+        if (-not $passed) {
+            Write-Host "  Log tail:"
+            if (Test-Path $logFile) {
+                Get-Content $logFile -Tail 30 | ForEach-Object { Write-Host "    $_" }
+            }
+            foreach ($msg in $logFailures) {
+                Write-Host "  LOG ASSERTION FAILED: $msg"
+            }
+        }
+
+        $result = @{ Name = $Name; Passed = $passed; Expected = $ExpectedExit; Got = $got; LogFailures = $logFailures }
     }
     catch {
         Write-Host "  FAIL  $($_.Exception.Message)"
@@ -1032,9 +1164,17 @@ try {
     New-E2EMinimalMsi -Path (Join-Path $ArtifactsDir 'payload.msi') | Out-Null
 
     # Build the server first so 'dotnet run --no-build' is fast
-    Write-Host 'Building example server...'
-    & dotnet build $ServerDir -c Release --nologo -v quiet
-    if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit $LASTEXITCODE" }
+    if (-not $SkipBuild) {
+        Write-Host 'Building example server...'
+        & dotnet build $ServerDir -c Release --nologo -v quiet
+        if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit $LASTEXITCODE" }
+    } else {
+        Write-Host 'Skipping example server build (-SkipBuild).'
+        $serverDll = Join-Path $ServerDir 'bin' 'Release' 'net10.0' 'server.dll'
+        if (-not (Test-Path -LiteralPath $serverDll)) {
+            throw "SkipBuild was set but the example server is not built: $serverDll"
+        }
+    }
 
     $serverJob = Start-E2EServer
 
@@ -1690,6 +1830,17 @@ try {
         }
     )
 
+    # These three negative-path scenarios spend most of their time in the
+    # updater's own retry/backoff sleeps. They use isolated temp dirs, unique
+    # log files, and no shared registry state, so they can overlap with the
+    # rest of the suite without changing C++ retry semantics.
+    $slowScenarioNames = @(
+        'RedirectDowngradeRejected',
+        'PinnedHostResolveNegative',
+        'PinnedHostSubstringNotMatched'
+    )
+    $deferredSlow = [System.Collections.Generic.List[hashtable]]::new()
+
     foreach ($s in $scenarios) {
         if ($s.ContainsKey('SkipWhen') -and $s.SkipWhen) {
             Write-Host "  SKIP  $($s.Name) (prerequisites not available)"
@@ -1714,7 +1865,24 @@ try {
             ExpectLogMatches     = $s.ContainsKey('ExpectLogMatches')     ? $s.ExpectLogMatches     : @()
             ExtraArgs            = $s.ContainsKey('ExtraArgs')            ? $s.ExtraArgs            : @()
         }
+
+        if ($slowScenarioNames -contains $s.Name) {
+            $invokeParams.NoWait = $true
+            $deferredSlow.Add((Invoke-Scenario @invokeParams))
+            continue
+        }
+
         $results.Add((Invoke-Scenario @invokeParams))
+    }
+
+    foreach ($deferred in $deferredSlow) {
+        if ($deferred.ContainsKey('Deferred') -and $deferred.Deferred) {
+            $results.Add((Complete-Scenario -Deferred $deferred))
+        } else {
+            # Start failed before the process launched; Invoke-Scenario already
+            # returned a completed failure result.
+            $results.Add($deferred)
+        }
     }
 
     # Concurrency regression: second launch of the same executable must exit with

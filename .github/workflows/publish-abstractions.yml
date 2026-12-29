@@ -32,7 +32,7 @@ jobs:
         run: dotnet build abstractions/src/Nefarius.Vicius.Abstractions.csproj -c Release
 
       - name: Pack
-        run: dotnet pack abstractions/src/Nefarius.Vicius.Abstractions.csproj -c Release -o abstractions/nupkg
+        run: dotnet pack abstractions/src/Nefarius.Vicius.Abstractions.csproj -c Release -o abstractions/nupkg --no-build
 
       # Exchange the GitHub OIDC token for a short-lived NuGet API key.
       # Must run immediately before the push step (key expires in ~1 hour).

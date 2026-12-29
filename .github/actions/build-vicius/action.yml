@@ -1,0 +1,226 @@
+name: Build vicius
+description: >
+  Restore cached vcpkg/UPX/vpatch state, stamp the build version, compile the
+  C++ solution for one platform, run native unit tests, pack with UPX, and
+  upload the vicius-<platform> artifact.
+
+inputs:
+  platform:
+    description: Solution platform name (x86, x64, or ARM64). x86 maps to Win32 in the .vcxproj.
+    required: true
+  updater-name:
+    description: TargetName stamped into the Release updater binary.
+    required: true
+  nuget-token:
+    description: Token used to read and write the GitHub Packages vcpkg binary cache on a cache miss.
+    required: true
+  github-actor:
+    description: GitHub actor used as the NuGet feed username.
+    required: true
+  repository-owner:
+    description: Repository owner that hosts the GitHub Packages NuGet feed.
+    required: true
+  git-ref:
+    description: github.ref for the current run; tag refs stamp a release version.
+    required: true
+  run-number:
+    description: github.run_number used for branch and pull-request version stamps.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve vcpkg triplet and submodule SHA
+      id: meta
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $triplet = switch ('${{ inputs.platform }}') {
+          'x86'   { 'x86-windows-static' }
+          'x64'   { 'x64-windows-static' }
+          'ARM64' { 'arm64-windows-static' }
+          default { throw "Unsupported platform '${{ inputs.platform }}'." }
+        }
+        $sha = (git rev-parse HEAD:vcpkg).Trim()
+        if (-not $sha) { throw 'Failed to resolve the vcpkg submodule commit SHA.' }
+        "triplet=$triplet" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "vcpkg_sha=$sha"   | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        Write-Output "triplet=$triplet"
+        Write-Output "vcpkg_sha=$sha"
+
+    - name: Restore vcpkg_installed cache
+      id: vcpkg-cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      with:
+        path: vcpkg_installed/${{ steps.meta.outputs.triplet }}
+        key: vcpkg-installed-${{ runner.os }}-${{ inputs.platform }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}-${{ steps.meta.outputs.vcpkg_sha }}
+
+    - name: Decide whether the vcpkg cache is usable
+      id: vcpkg-state
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $triplet = '${{ steps.meta.outputs.triplet }}'
+        # Manifest installs land in vcpkg_installed/<triplet>/<triplet>/, matching
+        # the compiler /I path. Checking <triplet>/include always misses.
+        $includeDir = Join-Path 'vcpkg_installed' (Join-Path $triplet (Join-Path $triplet 'include'))
+        $runnerProps = if ($env:VCPKG_INSTALLATION_ROOT) {
+          Join-Path $env:VCPKG_INSTALLATION_ROOT 'scripts\buildsystems\msbuild\vcpkg.props'
+        } else { '' }
+        $cacheHit = ('${{ steps.vcpkg-cache.outputs.cache-hit }}' -eq 'true')
+        $includeOk = Test-Path -LiteralPath $includeDir
+        $propsOk = [bool]$runnerProps -and (Test-Path -LiteralPath $runnerProps)
+        $usable = $cacheHit -and $includeOk -and $propsOk
+        if ($cacheHit -and -not $usable) {
+          Write-Output "vcpkg cache reported a hit but is not usable (include='$includeDir' exists=$includeOk; runner vcpkg.props='$runnerProps' exists=$propsOk); treating as a miss."
+        }
+        "cache_hit=$($usable.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        Write-Output "vcpkg cache usable: $usable"
+
+    - name: Init vcpkg submodule (shallow)
+      if: steps.vcpkg-state.outputs.cache_hit != 'true'
+      shell: pwsh
+      run: git submodule update --init --depth 1 vcpkg
+
+    - name: Configure NuGet credentials for vcpkg binary cache
+      if: steps.vcpkg-state.outputs.cache_hit != 'true'
+      shell: pwsh
+      run: |
+        nuget sources add `
+          -Name "GitHubPackages" `
+          -Source "https://nuget.pkg.github.com/${{ inputs.repository-owner }}/index.json" `
+          -Username "${{ inputs.github-actor }}" `
+          -Password "${{ inputs.nuget-token }}" `
+          -StorePasswordInClearText
+        nuget setapikey "${{ inputs.nuget-token }}" `
+          -Source "https://nuget.pkg.github.com/${{ inputs.repository-owner }}/index.json"
+
+    - name: Restore UPX cache
+      if: inputs.platform != 'ARM64'
+      id: upx-cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      with:
+        path: tools/.upx
+        key: upx-${{ runner.os }}-win64
+
+    - name: Resolve UPX
+      if: inputs.platform != 'ARM64'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        & "$env:GITHUB_WORKSPACE\tools\ensure-upx.ps1"
+        $upxDir = Join-Path $env:GITHUB_WORKSPACE 'tools\.upx'
+        if (Test-Path -LiteralPath (Join-Path $upxDir 'upx.exe')) {
+          $upxDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        }
+
+    - name: Restore vpatch cache
+      id: vpatch-cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      with:
+        path: ~\.dotnet\tools
+        key: vpatch-${{ runner.os }}-2.7.0
+
+    - name: Install vpatch
+      shell: pwsh
+      env:
+        DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+        DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        DOTNET_NOLOGO: '1'
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $toolsDir = Join-Path $env:USERPROFILE '.dotnet\tools'
+        $vpatch = Join-Path $toolsDir 'vpatch.exe'
+        if (-not (Test-Path -LiteralPath $vpatch)) {
+          dotnet tool install --global Nefarius.Tools.Vpatch --version 2.7.0
+        } else {
+          Write-Output "Using cached vpatch at $vpatch"
+        }
+        $toolsDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+    - name: Compute build version
+      id: version
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $ref = '${{ inputs.git-ref }}'
+        if ($ref.StartsWith('refs/tags/')) {
+          . .\.github\scripts\Get-ReleaseBuildVersion.ps1
+          $ver = Get-ReleaseBuildVersion -Ref $ref
+        } else {
+          $ver = "1.15.0.${{ inputs.run-number }}"
+        }
+        "BUILD_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        Write-Output "BUILD_VERSION=$ver"
+
+    - name: Stamp version into resource file
+      shell: pwsh
+      run: |
+        vpatch `
+          --stamp-version "$env:BUILD_VERSION" `
+          --target-file ".\src\vīcĭus.rc" `
+          --resource.file-version `
+          --resource.product-version
+
+    - name: Add MSBuild to PATH
+      uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce  # v2
+
+    - name: Build with MSBuild
+      shell: pwsh
+      env:
+        UPDATER_NAME: ${{ inputs.updater-name }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $msbuildArgs = @(
+          'vīcĭus.sln',
+          '/m',
+          '/p:Configuration=Release',
+          '/p:Platform=${{ inputs.platform }}',
+          "/p:UpdaterName=$env:UPDATER_NAME",
+          '/p:CI=true'
+        )
+        if ('${{ steps.vcpkg-state.outputs.cache_hit }}' -eq 'true') {
+          $msbuildArgs += '/p:VcpkgManifestInstall=false'
+          $msbuildArgs += '/p:VcpkgAutoBootstrap=false'
+          if ($env:VCPKG_INSTALLATION_ROOT) {
+            $root = $env:VCPKG_INSTALLATION_ROOT.TrimEnd('\') + '\'
+            $msbuildArgs += "/p:VcpkgRoot=$root"
+          }
+        }
+        & msbuild @msbuildArgs
+        if ($LASTEXITCODE -ne 0) { throw "msbuild failed with exit $LASTEXITCODE" }
+
+    - name: Run Markdown autolink tests
+      if: inputs.platform != 'ARM64'
+      shell: pwsh
+      run: |
+        $platformDir = if ('${{ inputs.platform }}' -eq 'x86') { 'Win32' } else { '${{ inputs.platform }}' }
+        & "tests\cpp\bin\$platformDir\Release\MarkdownAutolinkTests.exe"
+        if ($LASTEXITCODE -ne 0) { throw "MarkdownAutolinkTests failed with exit $LASTEXITCODE" }
+
+    - name: Run setup payload tests
+      if: inputs.platform != 'ARM64'
+      shell: pwsh
+      run: |
+        $platformDir = if ('${{ inputs.platform }}' -eq 'x86') { 'Win32' } else { '${{ inputs.platform }}' }
+        & "tests\cpp\bin\$platformDir\Release\SetupPayloadTests.exe"
+        if ($LASTEXITCODE -ne 0) { throw "SetupPayloadTests failed with exit $LASTEXITCODE" }
+
+    - name: Pack with UPX
+      if: inputs.platform != 'ARM64'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $exes = Get-ChildItem -Path "bin" -Filter "*.exe" -Recurse |
+                Where-Object { $_.Name -notlike '*_packed*' }
+        foreach ($exe in $exes) {
+          $packed = Join-Path $exe.DirectoryName "$($exe.BaseName)_packed.exe"
+          & "$env:GITHUB_WORKSPACE\tools\ensure-upx.ps1" -Pack -InputFile $exe.FullName -OutputFile $packed -Platform '${{ inputs.platform }}'
+        }
+
+    - name: Upload artifacts
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+      with:
+        name: vicius-${{ inputs.platform }}
+        path: bin/**/*.exe
+        if-no-files-found: error
