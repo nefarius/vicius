@@ -199,17 +199,24 @@ namespace util
         constexpr double kGib = kMib * 1024.0;
         const auto value = static_cast<double>(*bytes);
 
+        // Promote a unit when one-decimal rounding would otherwise display 1024.0 of that unit.
+        constexpr double kRoundUpToNextUnit = 1023.95;
+
         if (*bytes < 1024)
         {
             return std::format("{} B", *bytes);
         }
-        if (*bytes < 1024ull * 1024)
+
+        const double kibibytes = value / kKib;
+        if (kibibytes < kRoundUpToNextUnit)
         {
-            return std::format("{:.1f} KB", value / kKib);
+            return std::format("{:.1f} KB", kibibytes);
         }
-        if (*bytes < 1024ull * 1024 * 1024)
+
+        const double mebibytes = value / kMib;
+        if (mebibytes < kRoundUpToNextUnit)
         {
-            return std::format("{:.1f} MB", value / kMib);
+            return std::format("{:.1f} MB", mebibytes);
         }
 
         return std::format("{:.1f} GB", value / kGib);

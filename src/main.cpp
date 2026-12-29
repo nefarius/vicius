@@ -1157,9 +1157,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                         const auto& release = releases[ static_cast<size_t>(i) ];
                         ImGui::PushID(i);
                         ImGui::TableNextRow();
-                        ImGui::TableNextColumn();
 
                         const bool isSelected = cfg.GetSelectedReleaseId() == i;
+                        if (isSelected)
+                        {
+                            ImVec4 selectedBg = winapi::GetAccentColor();
+                            selectedBg.w = 0.35f;
+                            ImGui::TableSetBgColor(
+                                ImGuiTableBgTarget_RowBg0,
+                                ImGui::ColorConvertFloat4ToU32(selectedBg));
+                        }
+
+                        ImGui::TableNextColumn();
+
                         const bool rowClicked = ImGui::Selectable(
                             "##release",
                             isSelected,
