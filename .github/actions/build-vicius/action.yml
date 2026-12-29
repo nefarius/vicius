@@ -61,14 +61,18 @@ runs:
       run: |
         $ErrorActionPreference = 'Stop'
         $triplet = '${{ steps.meta.outputs.triplet }}'
-        $includeDir = Join-Path 'vcpkg_installed' $triplet 'include'
+        # Manifest installs land in vcpkg_installed/<triplet>/<triplet>/, matching
+        # the compiler /I path. Checking <triplet>/include always misses.
+        $includeDir = Join-Path 'vcpkg_installed' (Join-Path $triplet (Join-Path $triplet 'include'))
         $runnerProps = if ($env:VCPKG_INSTALLATION_ROOT) {
           Join-Path $env:VCPKG_INSTALLATION_ROOT 'scripts\buildsystems\msbuild\vcpkg.props'
         } else { '' }
         $cacheHit = ('${{ steps.vcpkg-cache.outputs.cache-hit }}' -eq 'true')
-        $usable = $cacheHit -and (Test-Path -LiteralPath $includeDir) -and $runnerProps -and (Test-Path -LiteralPath $runnerProps)
+        $includeOk = Test-Path -LiteralPath $includeDir
+        $propsOk = [bool]$runnerProps -and (Test-Path -LiteralPath $runnerProps)
+        $usable = $cacheHit -and $includeOk -and $propsOk
         if ($cacheHit -and -not $usable) {
-          Write-Output "vcpkg cache reported a hit but '$includeDir' or the runner vcpkg.props is missing; treating as a miss."
+          Write-Output "vcpkg cache reported a hit but is not usable (include='$includeDir' exists=$includeOk; runner vcpkg.props='$runnerProps' exists=$propsOk); treating as a miss."
         }
         "cache_hit=$($usable.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
         Write-Output "vcpkg cache usable: $usable"
