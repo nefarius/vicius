@@ -45,7 +45,9 @@ if ($Pack -and $Platform -eq 'ARM64') {
 # winget/choco entirely.
 # ---------------------------------------------------------------------------
 function Find-Upx {
-    $cached = Join-Path $PSScriptRoot '.upx' 'upx.exe'
+    # Windows PowerShell 5.1 Join-Path accepts only two segments; the DLL
+    # PostBuildEvent invokes this script with `powershell`, not `pwsh`.
+    $cached = Join-Path (Join-Path $PSScriptRoot '.upx') 'upx.exe'
     if (Test-Path -LiteralPath $cached) { return $cached }
     $cmd = Get-Command upx -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
