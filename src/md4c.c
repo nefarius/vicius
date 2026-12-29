@@ -3984,11 +3984,30 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
             } else if(end < line_end  &&
                         ISANYOF(end, URL_MAP[i].allowed_nonalnum_chars)  &&
                         md_scan_right_for_resolved_mark(ctx, right_cursor, end, &right_cursor) == NULL  &&
-                        ((end > line_beg && (ISALNUM(end-1) || CH(end-1) == _T(')')))  ||  CH(end) == _T('('))  &&
-                        ((end+1 < line_end && (ISALNUM(end+1) || CH(end+1) == _T('(')))  ||  CH(end) == _T(')')))
+                        ((end > line_beg && (ISALNUM(end-1) || CH(end-1) == _T(')')))  ||  CH(end) == _T('(')))
             {
-                if(CH(end) == URL_MAP[i].delim_char)
-                    n_components++;
+                OFF next = end + 1;
+                MD_MARK* next_cursor = right_cursor;
+
+                /* In URL suffixes, allow internal separator runs (e.g. /a...b).
+                 * Keep host rules and parenthesis handling unchanged, and do
+                 * not consume a run of trailing punctuation or Markdown marks. */
+                if(i > 0 && !ISANYOF(end, _T("()"))) {
+                    while(next < line_end && !ISANYOF(next, _T("()")) &&
+                            ISANYOF(next, URL_MAP[i].allowed_nonalnum_chars) &&
+                            md_scan_right_for_resolved_mark(ctx, next_cursor, next, &next_cursor) == NULL)
+                        next++;
+                }
+
+                if(CH(end) != _T(')') &&
+                        !(next < line_end && (ISALNUM(next) || CH(next) == _T('('))))
+                    break;
+
+                right_cursor = next_cursor;
+                for(OFF pos = end; pos < next; pos++) {
+                    if(CH(pos) == URL_MAP[i].delim_char)
+                        n_components++;
+                }
 
                 /* brackets have to be balanced. */
                 if(CH(end) == _T('(')) {
@@ -3999,7 +4018,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
                     n_open_brackets--;
                 }
 
-                end++;
+                end = next;
             } else {
                 break;
             }

@@ -1,6 +1,4 @@
-﻿using System.Text.RegularExpressions;
-
-using FastEndpoints;
+﻿using FastEndpoints;
 
 using Nefarius.Vicius.Abstractions.Models;
 using Nefarius.Vicius.Example.Server.Services;
@@ -12,7 +10,7 @@ namespace Nefarius.Vicius.Example.Server.Endpoints.Products;
 /// <summary>
 ///     Crafts update configuration for <a href="https://github.com/nefarius/HidHide">HidHide</a>.
 /// </summary>
-internal sealed partial class HidHideUpdatesEndpoint(IGitHubApiService githubApiService) : EndpointWithoutRequest
+internal sealed class HidHideUpdatesEndpoint(IGitHubApiService githubApiService) : EndpointWithoutRequest
 {
     public override void Configure()
     {
@@ -20,9 +18,6 @@ internal sealed partial class HidHideUpdatesEndpoint(IGitHubApiService githubApi
         AllowAnonymous();
         Options(x => x.WithTags("Production"));
     }
-
-    [GeneratedRegex(@"<!--[\s\S\n]*?-->")]
-    private partial Regex CommentRegex();
 
     public override async Task HandleAsync(CancellationToken ct)
     {
@@ -41,9 +36,6 @@ internal sealed partial class HidHideUpdatesEndpoint(IGitHubApiService githubApi
             await Send.NotFoundAsync(ct);
             return;
         }
-
-        // strips out comment blocks and redundant newlines
-        string summary = CommentRegex().Replace(release.Body, string.Empty).Trim('\r', '\n');
 
         UpdateResponse response = new()
         {
@@ -68,7 +60,7 @@ internal sealed partial class HidHideUpdatesEndpoint(IGitHubApiService githubApi
                     Name = release.Name,
                     PublishedAt = release.CreatedAt,
                     Version = System.Version.Parse(release.TagName.Replace("v", string.Empty)),
-                    Summary = summary,
+                    Summary = ReleaseSummaryFormatter.Format(release.Body),
                     DownloadUrl = asset.BrowserDownloadUrl,
                     DownloadSize = asset.Size,
                     LaunchArguments = "/exebasicui /qb",

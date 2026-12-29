@@ -52,11 +52,11 @@ namespace
         return 0;
     }
 
-    ParseResult Parse(const std::string& markdown)
+    ParseResult Parse(const std::string& markdown, unsigned flags = markdown::ParserFlags)
     {
         ParseResult result;
         MD_PARSER parser{};
-        parser.flags = markdown::ParserFlags;
+        parser.flags = flags;
         parser.enter_block = EnterBlock;
         parser.leave_block = LeaveBlock;
         parser.enter_span = EnterSpan;
@@ -94,6 +94,15 @@ namespace
             ++g_failed;
         }
     }
+
+    void ExpectSingleLink(const char* name, const char* text, const char* href,
+                          unsigned flags = markdown::ParserFlags)
+    {
+        const auto result = Parse(text, flags);
+        ExpectEq(name, result.links.size(), 1);
+        if (result.links.size() == 1)
+            ExpectEq(name, result.links.front().href, href);
+    }
 }
 
 int main()
@@ -109,7 +118,7 @@ int main()
     const ParseResult parsed = Parse(githubBody);
     ExpectEq("github body link count", parsed.links.size(), 4);
     ExpectEq("compare href", parsed.links.size() > 0 ? parsed.links[0].href : "",
-             "https://github.com/nefarius/BthPS3/compare/setup-v3.0.0-r6");
+             "https://github.com/nefarius/BthPS3/compare/setup-v3.0.0-r6...setup-v3.2.0");
     ExpectTrue("compare is autolink", parsed.links.size() > 0 && parsed.links[0].autolink);
     ExpectEq("pull href", parsed.links.size() > 1 ? parsed.links[1].href : "",
              "https://github.com/nefarius/BthPS3/pull/177");
@@ -121,11 +130,26 @@ int main()
              "https://example.com/angle");
     ExpectTrue("angle is autolink", parsed.links.size() > 3 && parsed.links[3].autolink);
 
-    const ParseResult angleCompare = Parse(
-        "<https://github.com/nefarius/BthPS3/compare/setup-v3.0.0-r6...setup-v3.2.0>");
-    ExpectEq("angle compare link count", angleCompare.links.size(), 1);
-    ExpectEq("angle compare href", angleCompare.links.size() > 0 ? angleCompare.links[0].href : "",
-             "https://github.com/nefarius/BthPS3/compare/setup-v3.0.0-r6...setup-v3.2.0");
+    const unsigned legacyFlags = markdown::ParserFlags & ~MD_FLAG_PERMISSIVEURLAUTOLINKS;
+    ExpectSingleLink("server-wrapped compare on a legacy client",
+        "**Full Changelog**: <https://github.com/nefarius/BthPS3/compare/setup-v3.2.1-r1...setup-v3.3.1>",
+        "https://github.com/nefarius/BthPS3/compare/setup-v3.2.1-r1...setup-v3.3.1", legacyFlags);
+
+    ExpectSingleLink("raw BthPS3 compare with CRLF",
+        "**Full Changelog**: https://github.com/nefarius/BthPS3/compare/setup-v3.2.1-r1...setup-v3.3.1\r\n",
+        "https://github.com/nefarius/BthPS3/compare/setup-v3.2.1-r1...setup-v3.3.1");
+    ExpectSingleLink("raw BthPS3 bot bullet with CRLF",
+        "* Update by @dependabot[bot] in https://github.com/nefarius/BthPS3/pull/187\r\n",
+        "https://github.com/nefarius/BthPS3/pull/187");
+    ExpectSingleLink("trailing sentence ellipsis", "See https://example.com/foo... Next sentence.",
+        "https://example.com/foo");
+    ExpectSingleLink("bold URL with separator run", "**https://example.com/a...b**",
+        "https://example.com/a...b");
+    ExpectSingleLink("underlined URL with separator run", "_https://example.com/a--b_",
+        "https://example.com/a--b");
+    ExpectSingleLink("suffix separator runs", "https://example.com/a__b?x=a--b#c...d",
+        "https://example.com/a__b?x=a--b#c...d");
+    ExpectEq("host separators stay strict", Parse("https://example..com/foo").links.size(), 0);
 
     const ParseResult plain = Parse("Ordinary text with no URLs.");
     ExpectEq("plain text link count", plain.links.size(), 0);

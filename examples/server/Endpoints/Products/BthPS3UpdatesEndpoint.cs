@@ -1,6 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 
 using FastEndpoints;
 
@@ -36,7 +35,7 @@ internal class BthPS3UpdatesEndpointRequest
 ///     sidecar (same serialized bytes) when <see cref="MinisignManifestSigner" /> is configured.
 /// </summary>
 [SuppressMessage("ReSharper", "InconsistentNaming")]
-internal sealed partial class BthPS3UpdatesEndpoint(
+internal sealed class BthPS3UpdatesEndpoint(
     IGitHubApiService githubApiService,
     MinisignManifestSigner signer,
     IMemoryCache cache,
@@ -51,13 +50,6 @@ internal sealed partial class BthPS3UpdatesEndpoint(
         AllowAnonymous();
         Options(x => x.WithTags("Production"));
     }
-
-    /// <summary>
-    ///     Strips HTML-style comment blocks from Markdown body. This was used in the past to carry metadata for the Advanced
-    ///     Installer Updater proxy.
-    /// </summary>
-    [GeneratedRegex(@"<!--[\s\S\n]*?-->")]
-    private partial Regex CommentRegex();
 
     public override async Task HandleAsync(BthPS3UpdatesEndpointRequest req, CancellationToken ct)
     {
@@ -150,9 +142,6 @@ internal sealed partial class BthPS3UpdatesEndpoint(
 
     private UpdateResponse BuildResponse(Release release, ReleaseAsset asset, System.Version version)
     {
-        // strips out comment blocks and redundant newlines
-        string summary = CommentRegex().Replace(release.Body, string.Empty).Trim('\r', '\n');
-
         return new UpdateResponse
         {
             Shared = new SharedConfig
@@ -175,7 +164,7 @@ internal sealed partial class BthPS3UpdatesEndpoint(
                     Name = release.Name,
                     PublishedAt = release.CreatedAt,
                     Version = version,
-                    Summary = summary,
+                    Summary = ReleaseSummaryFormatter.Format(release.Body),
                     DownloadUrl = asset.BrowserDownloadUrl,
                     DownloadSize = asset.Size,
                     LaunchArguments = """

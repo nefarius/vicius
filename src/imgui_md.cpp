@@ -455,17 +455,16 @@ void imgui_md::render_text(const char* str, const char* str_end)
 		
 		if (!m_href.empty()) {
 
-			ImVec4 c;
+			ImVec4 c = get_color();
 			if (ImGui::IsItemHovered()) {
-
+				ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 				ImGui::SetTooltip("%s", m_href.c_str());
 
-				c = s.Colors[ImGuiCol_ButtonHovered];
 				if (ImGui::IsMouseReleased(0)) {
 					open_url();
 				}
 			} else {
-				c = s.Colors[ImGuiCol_Button];
+				c.w *= 0.65f;
 			}
 			line(c, true);
 		}
