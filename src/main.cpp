@@ -1069,6 +1069,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                 ImGui::PopFont();
 
                 const auto& release = cfg.GetSelectedRelease();
+                ImGui::TextDisabled("%s (%s)", release.name.c_str(), release.version.c_str());
+
                 const float changelogRegionWidth = ImGui::GetContentRegionAvail().x - SCALED(20);
                 // Height: fill from the current cursor down to the footer separator,
                 // leaving a single ItemSpacing gap so the separator is not obscured.
@@ -1119,8 +1121,120 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             {
                 isBackDisabled = false;
 
-                // TODO: implement me! The idea behind this page is to offer a list of releases for the user to choose from
-                currentPage = WizardPage::SingleVersionSummary;
+                ImGui::Indent(leftBorderIndent);
+                ImGui::PushFont(G_Font_H1);
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(30));
+                ImGui::Text("Available Updates");
+                ImGui::PopFont();
+
+                ImGui::TextDisabled("Select a version to view its summary and install:");
+
+                const float listRegionWidth = ImGui::GetContentRegionAvail().x - SCALED(20);
+                const float listHeight = footerSepY - ImGui::GetCursorPosY()
+                                         - ImGui::GetStyle().ItemSpacing.y;
+                ImGui::BeginChild(
+                    "ReleasesList",
+                    ImVec2(listRegionWidth, listHeight),
+                    true,
+                    ImGuiWindowFlags_None
+                );
+
+                constexpr ImGuiTableFlags tableFlags =
+                    ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                    ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_ScrollY;
+                if (ImGui::BeginTable("Releases", 4, tableFlags, ImVec2(0.0f, ImGui::GetContentRegionAvail().y)))
+                {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("Release", ImGuiTableColumnFlags_WidthStretch, 2.4f);
+                    ImGui::TableSetupColumn("Version", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                    ImGui::TableSetupColumn("Published", ImGuiTableColumnFlags_WidthStretch, 1.1f);
+                    ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthStretch, 0.8f);
+                    ImGui::TableHeadersRow();
+
+                    const auto& releases = cfg.GetReleases();
+                    for (int i = 0; i < static_cast<int>(releases.size()); ++i)
+                    {
+                        const auto& release = releases[ static_cast<size_t>(i) ];
+                        ImGui::PushID(i);
+                        ImGui::TableNextRow();
+
+                        const bool isSelected = cfg.GetSelectedReleaseId() == i;
+                        if (isSelected)
+                        {
+                            ImVec4 selectedBg = winapi::GetAccentColor();
+                            selectedBg.w = 0.35f;
+                            ImGui::TableSetBgColor(
+                                ImGuiTableBgTarget_RowBg0,
+                                ImGui::ColorConvertFloat4ToU32(selectedBg));
+                        }
+
+                        ImGui::TableNextColumn();
+
+                        const bool rowClicked = ImGui::Selectable(
+                            "##release",
+                            isSelected,
+                            ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick);
+                        if (rowClicked)
+                        {
+                            cfg.SetSelectedRelease(i);
+                            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                            {
+                                currentPage = WizardPage::SingleVersionSummary;
+                            }
+                        }
+
+                        ImGui::SameLine();
+                        if (i == 0)
+                        {
+                            ImGui::Text("%s (Latest)", release.name.c_str());
+                        }
+                        else
+                        {
+                            ImGui::TextUnformatted(release.name.c_str());
+                        }
+
+                        ImGui::TableNextColumn();
+                        ImGui::TextUnformatted(release.version.c_str());
+
+                        ImGui::TableNextColumn();
+                        const auto published = util::FormatPublishedDate(release.publishedAt);
+                        ImGui::TextUnformatted(published.c_str());
+
+                        ImGui::TableNextColumn();
+                        const auto sizeText = util::FormatByteSize(release.downloadSize);
+                        ImGui::TextUnformatted(sizeText.c_str());
+
+                        ImGui::PopID();
+                    }
+
+                    ImGui::EndTable();
+                }
+
+                ImGui::EndChild();
+
+                // Place "View details" to the left of the always-present Cancel button.
+                {
+                    const ImGuiStyle& st = ImGui::GetStyle();
+                    const float cancelW  = ImGui::CalcTextSize("Cancel", nullptr, true).x + st.FramePadding.x * 2.0f;
+                    const float viewW    = ImGui::CalcTextSize("View details", nullptr, true).x + st.FramePadding.x * 2.0f;
+                    const float viewX    = ImGui::GetWindowWidth() - st.WindowPadding.x - cancelW - st.ItemSpacing.x - viewW;
+                    ImGui::SetCursorPos(ImVec2(viewX, footerButtonY));
+                }
+                ImGui::PushStyleColor(ImGuiCol_Button,        winapi::GetAccentColor());
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, winapi::GetAccentColorHovered());
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive,  winapi::GetAccentColorActive());
+                bool viewDetailsClicked = ImGui::Button("View details");
+#if defined(NV_FLAGS_ALLOW_HTTP_DOWNLOAD)
+                viewDetailsClicked = viewDetailsClicked || e2eAutoAdvanceWizard;
+#endif
+                if (viewDetailsClicked)
+                {
+                    currentPage = WizardPage::SingleVersionSummary;
+                }
+                ImGui::PopStyleColor(3);
+
+                ImGui::Unindent(leftBorderIndent);
+
                 break;
             }
             case WizardPage::DownloadAndInstall:

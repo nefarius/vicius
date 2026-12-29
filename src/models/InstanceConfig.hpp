@@ -249,6 +249,12 @@ namespace models
         int GetSelectedReleaseId() const { return selectedRelease; }
 
         /**
+         * \brief Returns the filtered, version-sorted list of available releases.
+         * \return The remote releases currently offered to the user.
+         */
+        [[nodiscard]] const std::vector<UpdateRelease>& GetReleases() const { return remote.releases; }
+
+        /**
          * \brief Returns the most recent download failure reason, if any.
          */
         [[nodiscard]] std::string GetLastDownloadError() const { return lastDownloadError; }

@@ -7,13 +7,13 @@ enum class WizardPage
 	 */
     Start = 0,
     /**
-	 * \brief Single update available, displays single summary.
-	 */
-    SingleVersionSummary,
-    /**
 	 * \brief Multiple new version available, display list and details.
 	 */
     MultipleVersionsOverview,
+    /**
+	 * \brief Single update available, displays single summary.
+	 */
+    SingleVersionSummary,
     /**
 	 * \brief Download and install right now.
 	 */
