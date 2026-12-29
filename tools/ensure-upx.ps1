@@ -40,9 +40,13 @@ if ($Pack -and $Platform -eq 'ARM64') {
 }
 
 # ---------------------------------------------------------------------------
-# Helper: try to find upx on PATH and return the full path, or $null.
+# Helper: try to find upx on PATH or in the local tools/.upx cache and return
+# the full path, or $null. The cache is checked first so CI restores skip
+# winget/choco entirely.
 # ---------------------------------------------------------------------------
 function Find-Upx {
+    $cached = Join-Path $PSScriptRoot '.upx' 'upx.exe'
+    if (Test-Path -LiteralPath $cached) { return $cached }
     $cmd = Get-Command upx -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     return $null
@@ -171,9 +175,20 @@ $upxPath = Find-Upx
 if (-not $upxPath) {
     Write-Host '[ensure-upx] UPX not found on PATH. Attempting auto-install...'
 
-    if (Invoke-WingetInstall) {
-        Update-ProcessPath
-        $upxPath = Find-Upx
+    # GitHub-hosted runners already have Chocolatey, but `choco install upx`
+    # costs 15-20s. Prefer the SHA256-verified GitHub download into tools/.upx
+    # so a subsequent actions/cache restore can skip install entirely.
+    $preferGitHubDownload = $env:GITHUB_ACTIONS -eq 'true'
+
+    if ($preferGitHubDownload) {
+        $upxPath = Invoke-GitHubDownload
+    }
+
+    if (-not $upxPath) {
+        if (Invoke-WingetInstall) {
+            Update-ProcessPath
+            $upxPath = Find-Upx
+        }
     }
 
     if (-not $upxPath) {
@@ -183,7 +198,7 @@ if (-not $upxPath) {
         }
     }
 
-    if (-not $upxPath) {
+    if (-not $upxPath -and -not $preferGitHubDownload) {
         $upxPath = Invoke-GitHubDownload
     }
 

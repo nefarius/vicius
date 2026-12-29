@@ -2,13 +2,10 @@
   <!-- VcpkgRoot is resolved in Directory.Build.props and carries over here. -->
   <Import Project="$(VcpkgRoot)scripts\buildsystems\msbuild\vcpkg.targets" />
   <!--
-    Bootstrap the local submodule only when it is checked out but has not yet
-    been compiled (first local build after cloning with submodules).
+    vcpkg.targets already runs VcpkgBootstrap (once per MSBuild invocation)
+    before VcpkgInstallManifestDependencies. A PreBuildEvent that also called
+    bootstrap-vcpkg.bat used to run twice per build because its
+    !Exists('$(VcpkgRoot)vcpkg.exe') condition was evaluated before the first
+    project had produced vcpkg.exe.
   -->
-  <ItemDefinitionGroup Condition="'$(VcpkgEnabled)' != 'false' And Exists('$(VcpkgRoot)bootstrap-vcpkg.bat') And !Exists('$(VcpkgRoot)vcpkg.exe')">
-    <PreBuildEvent>
-      <Command>$(VcpkgRoot)bootstrap-vcpkg.bat</Command>
-      <Message>Bootstrap vcpkg</Message>
-    </PreBuildEvent>
-  </ItemDefinitionGroup>
 </Project>

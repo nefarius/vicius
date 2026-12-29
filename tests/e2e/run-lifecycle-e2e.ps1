@@ -48,7 +48,11 @@ param(
     [Parameter(Mandatory)]
     [string] $ServerDir,
 
-    [string] $LogDir = (Join-Path $PSScriptRoot 'e2e-lifecycle-logs')
+    [string] $LogDir = (Join-Path $PSScriptRoot 'e2e-lifecycle-logs'),
+
+    # Skip the implicit 'dotnet build' of the example server when the caller
+    # (CI) has already built it in a previous step.
+    [switch] $SkipBuild
 )
 
 Set-StrictMode -Version Latest
@@ -115,9 +119,17 @@ function Send-WmClose {
 # ---------------------------------------------------------------------------
 
 function Start-E2EServer {
-    Write-Host 'Building example server...'
-    & dotnet build $ServerDir -c Release --nologo -v quiet | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit $LASTEXITCODE" }
+    if (-not $SkipBuild) {
+        Write-Host 'Building example server...'
+        & dotnet build $ServerDir -c Release --nologo -v quiet | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit $LASTEXITCODE" }
+    } else {
+        Write-Host 'Skipping example server build (-SkipBuild).'
+        $serverDll = Join-Path $ServerDir 'bin' 'Release' 'net10.0' 'server.dll'
+        if (-not (Test-Path -LiteralPath $serverDll)) {
+            throw "SkipBuild was set but the example server is not built: $serverDll"
+        }
+    }
 
     Write-Host 'Starting example server...'
     $env:VICIUS_E2E        = '1'
@@ -148,7 +160,7 @@ function Start-E2EServer {
             $r = Invoke-WebRequest -Uri $readyUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
             if ($r.StatusCode -eq 200) { $ready = $true; break }
         } catch { }
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 100
     }
 
     if (-not $ready) {

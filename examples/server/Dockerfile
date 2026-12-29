@@ -15,10 +15,10 @@ COPY abstractions/src/ abstractions/src/
 COPY abstractions/README.md abstractions/README.md
 COPY assets/NSS-128x128.png assets/NSS-128x128.png
 WORKDIR "/src/examples/server"
-RUN dotnet build "server.csproj" -c Release -o /app/build
+RUN dotnet build "server.csproj" -c Release
 
 FROM build AS publish
-RUN dotnet publish "server.csproj" -c Release -o /app/publish /p:UseAppHost=false
+RUN dotnet publish "server.csproj" -c Release -o /app/publish /p:UseAppHost=false --no-build
 
 FROM base AS final
 WORKDIR /app
