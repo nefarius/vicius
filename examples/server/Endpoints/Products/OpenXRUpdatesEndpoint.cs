@@ -74,7 +74,7 @@ internal sealed partial class OpenXRUpdatesEndpoint(
                     {
                         Name = release.Name,
                         Version = version,
-                        Summary = release.Body,
+                        Summary = ReleaseSummaryFormatter.Format(release.Body),
                         PublishedAt = release.CreatedAt,
                         DownloadUrl = asset.BrowserDownloadUrl,
                         // NOTE: this is the default value on the client, it's set here for demonstration purposes

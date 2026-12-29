@@ -43,7 +43,10 @@ public sealed class BthPS3UpdatesEndpointTests : IClassFixture<ServerFactory>
         Assert.Equal(string.Empty, request.RequestUri?.Query);
         Assert.Equal("https://example.test/BthPS3_x64.msi", Assert.Single(manifest.Releases).DownloadUrl);
         Assert.Equal(new Version(2, 17, 0), manifest.Releases[0].Version);
-        Assert.Equal("Visible notes", manifest.Releases[0].Summary);
+        Assert.Equal(
+            "Visible notes\r\n* Fix in <https://github.com/nefarius/BthPS3/pull/187>\r\n"
+            + "**Full Changelog**: <https://github.com/nefarius/BthPS3/compare/setup-v3.2.1-r1...setup-v3.3.1>",
+            manifest.Releases[0].Summary);
         Assert.Equal("BthPS3", manifest.Shared?.ProductName);
         RegistryValueConfig detection = Assert.IsType<RegistryValueConfig>(manifest.Shared?.Detection);
         Assert.Equal(RegistryHive.HKLM, detection.Hive);
@@ -208,7 +211,8 @@ public sealed class BthPS3UpdatesEndpointTests : IClassFixture<ServerFactory>
         GitHubReleaseFactory.Create(
             tagName,
             "BthPS3 2.17.0",
-            "<!-- hidden metadata -->\nVisible notes",
+            "<!-- hidden metadata -->\r\nVisible notes\r\n* Fix in https://github.com/nefarius/BthPS3/pull/187\r\n"
+            + "**Full Changelog**: https://github.com/nefarius/BthPS3/compare/setup-v3.2.1-r1...setup-v3.3.1",
             ("Nefarius_BthPS3_Drivers_x64_v2.17.0.msi", "https://example.test/BthPS3_x64.msi", 15163392),
             ("Nefarius_BthPS3_Drivers_arm64_v2.17.0.msi", "https://example.test/BthPS3_arm64.msi", 14000000),
             ("Nefarius_BthPS3_Drivers_x86_v2.17.0.msi", "https://example.test/BthPS3_x86.msi", 12000000));
