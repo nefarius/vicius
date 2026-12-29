@@ -186,6 +186,52 @@ namespace util
     void stripNulls(std::string& s) { s.erase(std::ranges::find(s, '\0'), s.end()); }
 
     void stripNulls(std::wstring& s) { s.erase(std::ranges::find(s, L'\0'), s.end()); }
+
+    std::string FormatByteSize(const std::optional<size_t>& bytes)
+    {
+        if (!bytes.has_value())
+        {
+            return "\xE2\x80\x94";
+        }
+
+        constexpr double kKib = 1024.0;
+        constexpr double kMib = kKib * 1024.0;
+        constexpr double kGib = kMib * 1024.0;
+        const auto value = static_cast<double>(*bytes);
+
+        if (*bytes < 1024)
+        {
+            return std::format("{} B", *bytes);
+        }
+        if (*bytes < 1024ull * 1024)
+        {
+            return std::format("{:.1f} KB", value / kKib);
+        }
+        if (*bytes < 1024ull * 1024 * 1024)
+        {
+            return std::format("{:.1f} MB", value / kMib);
+        }
+
+        return std::format("{:.1f} GB", value / kGib);
+    }
+
+    std::string FormatPublishedDate(const std::string& publishedAt)
+    {
+        if (publishedAt.size() < 10 || publishedAt[ 4 ] != '-' || publishedAt[ 7 ] != '-')
+        {
+            return "\xE2\x80\x94";
+        }
+
+        for (const size_t i : {0, 1, 2, 3, 5, 6, 8, 9})
+        {
+            if (publishedAt[ i ] < '0' || publishedAt[ i ] > '9')
+            {
+                return "\xE2\x80\x94";
+            }
+        }
+
+        return publishedAt.substr(0, 10);
+    }
 }
 
 namespace winapi

@@ -27,6 +27,20 @@ namespace util
     int CompareVersions(const semver::version& a, const semver::version& b);
     void stripNulls(std::string& s);
     void stripNulls(std::wstring& s);
+
+    /**
+     * \brief Formats an optional byte count for UI display.
+     * \param bytes Size in bytes, or empty when the server omitted downloadSize.
+     * \return A concise B/KB/MB/GB string, or an em dash when the size is unknown.
+     */
+    [[nodiscard]] std::string FormatByteSize(const std::optional<size_t>& bytes);
+
+    /**
+     * \brief Extracts a YYYY-MM-DD prefix from an ISO-8601 timestamp.
+     * \param publishedAt The release publishedAt string.
+     * \return The date prefix, or an em dash when the value is empty or unrecognized.
+     */
+    [[nodiscard]] std::string FormatPublishedDate(const std::string& publishedAt);
 }
 
 namespace winapi
