@@ -74,6 +74,8 @@
 #define NV_E_TEMPORARY_HANDOFF                       123
 /** Machine-wide --install / --uninstall was requested without an elevated Administrator or SYSTEM token. */
 #define NV_E_ELEVATION_REQUIRED                      124
+/** Machine-wide --install / --uninstall was requested from a path that is not administrator-protected. */
+#define NV_E_MACHINE_WIDE_PATH                       125
 
 //
 // Success codes

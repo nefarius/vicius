@@ -294,6 +294,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
         }
         return std::nullopt;
     };
+    const auto requireMachineWidePath = [&]() -> std::optional<int>
+    {
+        if (registrationScope != registration::RegistrationScope::Machine)
+        {
+            return std::nullopt;
+        }
+
+        if (const auto pathRet = cfg.ValidateMachineWideRegistrationPath(); !pathRet)
+        {
+            spdlog::critical("{}", pathRet.error());
+            cfg.TryDisplayErrorDialog("Machine-wide registration requires a protected install path", pathRet.error());
+            return NV_E_MACHINE_WIDE_PATH;
+        }
+        return std::nullopt;
+    };
 
 #pragma region Install command
 
@@ -305,6 +320,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
         if (const auto elevationError = requireMachineWideElevation())
         {
             return *elevationError;
+        }
+        if (const auto pathError = requireMachineWidePath())
+        {
+            return *pathError;
+        }
+
+        if (registrationScope == registration::RegistrationScope::Machine)
+        {
+            if (const auto leftover = cfg.RemoveAutostart(registration::RegistrationScope::CurrentUser); !leftover)
+            {
+                spdlog::critical("Failed to remove leftover per-user autostart: {}", leftover.error());
+                cfg.TryDisplayErrorDialog("Failed to remove leftover per-user autostart", leftover.error());
+                return NV_E_AUTOSTART;
+            }
         }
 
         if (!cmdl[ {NV_CLI_NO_AUTOSTART} ])
@@ -387,6 +416,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
         {
             return *elevationError;
         }
+        if (const auto pathError = requireMachineWidePath())
+        {
+            return *pathError;
+        }
 
         if (const auto autoRet = cfg.RemoveAutostart(registrationScope); !autoRet)
         {
@@ -397,7 +430,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             return NV_E_AUTOSTART;
         }
 
-        if (const auto taskRet = cfg.RemoveScheduledTask(); !taskRet)
+        if (const auto taskRet = cfg.RemoveScheduledTask(registrationScope); !taskRet)
         {
             // TODO: better fallback action?
 

@@ -135,7 +135,8 @@ catch (const _com_error& error)
     return TaskError("Prepare Task Scheduler arguments", error.Error());
 }
 
-std::expected<void, std::string> models::InstanceConfig::RemoveScheduledTask() const
+std::expected<void, std::string> models::InstanceConfig::RemoveScheduledTask(
+    const registration::RegistrationScope scope) const
 try
 {
     const winapi::ScopedComInit apartment(COINIT_APARTMENTTHREADED);
@@ -151,6 +152,40 @@ try
         return TaskError("Get root task folder", hr);
 
     const _bstr_t name(ConvertAnsiToWide(appFilename).c_str());
+    if (scope == registration::RegistrationScope::CurrentUser)
+    {
+        winrt::com_ptr<IRegisteredTask> existing;
+        const auto getHr = root->GetTask(name, existing.put());
+        if (getHr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
+            return {};
+        if (FAILED(getHr))
+            return TaskError("Get scheduled task", getHr);
+
+        winrt::com_ptr<ITaskDefinition> definition;
+        if (const auto hr = existing->get_Definition(definition.put()); FAILED(hr))
+            return TaskError("Get scheduled task definition", hr);
+        winrt::com_ptr<IPrincipal> principal;
+        if (const auto hr = definition->get_Principal(principal.put()); FAILED(hr))
+            return TaskError("Get scheduled task principal", hr);
+
+        TASK_LOGON_TYPE logonType = TASK_LOGON_NONE;
+        if (const auto hr = principal->get_LogonType(&logonType); FAILED(hr))
+            return TaskError("Get scheduled task logon type", hr);
+        _bstr_t groupId;
+        if (const auto hr = principal->get_GroupId(groupId.GetAddress()); FAILED(hr))
+            return TaskError("Get scheduled task group", hr);
+
+        const bool machineWideTask = logonType == TASK_LOGON_GROUP ||
+            (groupId.length() > 0 &&
+             CompareStringOrdinal(groupId, -1, registration::kBuiltinUsersGroupSid, -1, TRUE) == CSTR_EQUAL);
+        if (machineWideTask)
+        {
+            spdlog::info("Leaving machine-wide Scheduled Task '{}' in place during per-user uninstall",
+                         appFilename);
+            return {};
+        }
+    }
+
     if (const auto hr = root->DeleteTask(name, 0); FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
         return TaskError("Delete scheduled task", hr);
     return {};

@@ -16,6 +16,7 @@ These snippets are intended for the corresponding Vicius pages in `nefarius/docs
 | `119` (`NV_E_MANIFEST_DOWNGRADE`) | The manifest was rejected by the persisted rollback policy. |
 | `123` (`NV_E_TEMPORARY_HANDOFF`) | The temporary updater could not authenticate or complete the handoff. |
 | `124` (`NV_E_ELEVATION_REQUIRED`) | `--install --machine-wide` or `--uninstall --machine-wide` was requested from a process that is not an elevated Administrator or `SYSTEM`. Re-run from an elevated prompt or installer. |
+| `125` (`NV_E_MACHINE_WIDE_PATH`) | `--install --machine-wide` or `--uninstall --machine-wide` was requested from an updater path that is not administrator-protected on the Windows system drive, or that contains a reparse point. Install the updater under an administrator-owned directory such as `Program Files` and retry. |
 
 `201` (`NV_S_SELF_UPDATER`) reports that the updater handed off to the self-update process, not that replacement has already succeeded.
 
@@ -26,8 +27,11 @@ These snippets are intended for the corresponding Vicius pages in `nefarius/docs
 Can be used with [`--install`](#-install) or [`--uninstall`](#-uninstall) to register or remove autostart and the daily Scheduled Task for every interactive user on the machine, instead of only the current user.
 
 - `--install --machine-wide` writes `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run` (64-bit view) with `"<updater>" --autostart --no-scheduled-task`, and creates one Scheduled Task that runs as `BUILTIN\Users` (`S-1-5-32-545`) in each interactive session.
+- `--install --machine-wide` also removes the current user's leftover `HKCU` Run value for the same updater name, then recreates the shared Scheduled Task as machine-wide. Other users' per-user Run values are left in place and must be cleaned separately if they should not keep launching `--autostart`.
 - `--uninstall --machine-wide` removes that machine-wide Run value and Scheduled Task. A missing value or task is not an error.
+- A per-user `--uninstall` removes the current-user Run value and leaves a machine-wide Scheduled Task in place.
 - The process must already be elevated (Administrator or `SYSTEM`). Unelevated callers exit with `124` (`NV_E_ELEVATION_REQUIRED`) and do not change registration.
+- The updater must already be installed on an administrator-protected path on the Windows system drive, with no reparse points along the installation path. Callers that fail this check exit with `125` (`NV_E_MACHINE_WIDE_PATH`) and do not change registration.
 - `--no-autostart` and `--no-scheduled-task` still skip the corresponding machine-wide step.
 - Without `--machine-wide`, `--install` / `--uninstall` keep the existing per-user `HKCU` Run key and current-user Scheduled Task.
 

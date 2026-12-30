@@ -21,6 +21,7 @@
         NV_S_LAUNCHED_TEMPORARY = 207
         NV_E_TEMPORARY_HANDOFF = 123
         NV_E_ELEVATION_REQUIRED = 124
+        NV_E_MACHINE_WIDE_PATH = 125
         NV_E_SERVER_RESPONSE = 104
         NV_E_SIGNATURE_INVALID = 116
         NV_E_DOWNLOAD_FAILED = 107
@@ -1108,6 +1109,14 @@ function Invoke-SameNameIsolationScenario {
     }
 }
 
+function New-E2EProtectedWorkDir {
+    param([string] $Name)
+
+    $workDir = Join-Path ${env:ProgramFiles} "vicius E2E $Name $(New-Guid)"
+    New-Item -ItemType Directory -Path $workDir | Out-Null
+    return $workDir
+}
+
 function Invoke-RegistrationScenario {
     param(
         [string] $SourceBin,
@@ -1120,8 +1129,13 @@ function Invoke-RegistrationScenario {
 
     $exeName = if ($MachineWide) { 'e2e_RegMachine_Updater.exe' } else { 'e2e_RegUser_Updater.exe' }
     $stem = [System.IO.Path]::GetFileNameWithoutExtension($exeName)
-    $workDir = Join-Path $env:TEMP "vicius E2E $Name $(New-Guid)"
-    New-Item -ItemType Directory -Path $workDir | Out-Null
+    $workDir = if ($MachineWide) {
+        New-E2EProtectedWorkDir -Name $Name
+    } else {
+        $dir = Join-Path $env:TEMP "vicius E2E $Name $(New-Guid)"
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $dir
+    }
     $exePath = Join-Path $workDir $exeName
     $installLog = Join-Path $LogDir "$Name-install.log"
     $autostartLog = Join-Path $LogDir "$Name-autostart.log"
@@ -1132,6 +1146,11 @@ function Invoke-RegistrationScenario {
     try {
         Copy-Item -LiteralPath $SourceBin -Destination $exePath
         Remove-E2ERegistrationArtifacts -Stem $stem -MachineWide:$MachineWide
+        if ($MachineWide) {
+            New-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Force | Out-Null
+            Set-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' `
+                -Name $stem -Value "`"$exePath`" --autostart"
+        }
 
         $installArgs = @('--install')
         if ($MachineWide) { $installArgs += '--machine-wide' }
@@ -1152,6 +1171,9 @@ function Invoke-RegistrationScenario {
             if ($MachineWide) {
                 if ($runValue -notlike '*--autostart --no-scheduled-task*') {
                     $failures.Add("machine-wide Run value missing --autostart --no-scheduled-task: $runValue")
+                }
+                if ($null -ne (Get-E2ERunValue -Hive CurrentUser -Name $stem)) {
+                    $failures.Add('machine-wide install left the current-user HKCU Run value in place')
                 }
             } elseif ($runValue -notlike '*--autostart*') {
                 $failures.Add("per-user Run value missing --autostart: $runValue")
@@ -1181,6 +1203,18 @@ function Invoke-RegistrationScenario {
             $autostartText = if (Test-Path $autostartLog) { Get-Content $autostartLog -Raw -ErrorAction SilentlyContinue } else { '' }
             if ($autostartText -like '*Failed to (re-)create Scheduled Task*') {
                 $failures.Add("machine-wide --autostart --no-scheduled-task attempted to rewrite the task (exit $autostartExit)")
+            }
+
+            $perUserUninstall = Invoke-UpdaterCli -ExePath $exePath -ArgumentList @('--uninstall') `
+                -LogFile $uninstallLog -Description "$Name per-user uninstall"
+            if ($perUserUninstall -ne 200) {
+                $failures.Add("per-user uninstall after machine-wide install exit $perUserUninstall, expected 200")
+            }
+            if ($null -eq (Get-ScheduledTask -TaskName $stem -TaskPath '\' -ErrorAction SilentlyContinue)) {
+                $failures.Add('per-user uninstall deleted the machine-wide Scheduled Task')
+            }
+            if ($null -eq (Get-E2ERunValue -Hive LocalMachine -Name $stem)) {
+                $failures.Add('per-user uninstall removed the machine-wide HKLM Run value')
             }
         } elseif ([string]$task.Principal.LogonType -ne 'Interactive') {
             $failures.Add("per-user task LogonType was '$($task.Principal.LogonType)', expected Interactive")
@@ -1259,6 +1293,61 @@ function Invoke-MachineWideUnelevatedScenario {
             -LogFile $uninstallLog -Description "$Name uninstall"
         if ($uninstallExit -ne 124) {
             $failures.Add("unelevated machine-wide uninstall exit $uninstallExit, expected 124")
+        }
+
+        $passed = $failures.Count -eq 0
+        $status = if ($passed) { 'PASS' } else { 'FAIL' }
+        Write-Host "  $status  install=$got"
+        foreach ($msg in $failures) { Write-Host "  ASSERTION FAILED: $msg" }
+        return @{ Name = $Name; Passed = $passed; Expected = $ExpectedExit; Got = $got; LogFailures = @($failures) }
+    }
+    catch {
+        Write-Host "  FAIL  $($_.Exception.Message)"
+        return @{ Name = $Name; Passed = $false; Expected = $ExpectedExit; Got = $got; LogFailures = @($_.Exception.Message) }
+    }
+    finally {
+        Remove-E2ERegistrationArtifacts -Stem $stem -MachineWide
+        Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-MachineWideUnprotectedPathScenario {
+    param([string] $SourceBin)
+
+    $Name = 'MachineWideUnprotectedPath'
+    $ExpectedExit = 125
+    Write-Header "Scenario: $Name (expect exit $ExpectedExit)"
+
+    $exeName = 'e2e_RegUnprotected_Updater.exe'
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($exeName)
+    $workDir = Join-Path $env:TEMP "vicius E2E $Name $(New-Guid)"
+    New-Item -ItemType Directory -Path $workDir | Out-Null
+    $exePath = Join-Path $workDir $exeName
+    $installLog = Join-Path $LogDir "$Name-install.log"
+    $uninstallLog = Join-Path $LogDir "$Name-uninstall.log"
+    $failures = [System.Collections.Generic.List[string]]::new()
+    $got = $null
+
+    try {
+        Copy-Item -LiteralPath $SourceBin -Destination $exePath
+        Remove-E2ERegistrationArtifacts -Stem $stem -MachineWide
+
+        $got = Invoke-UpdaterCli -ExePath $exePath -ArgumentList @('--install', '--machine-wide') `
+            -LogFile $installLog -Description "$Name install"
+        if ($got -ne 125) {
+            $failures.Add("unprotected machine-wide install exit $got, expected 125")
+        }
+        if ($null -ne (Get-E2ERunValue -Hive LocalMachine -Name $stem)) {
+            $failures.Add('unprotected machine-wide install wrote an HKLM Run value')
+        }
+        if ($null -ne (Get-ScheduledTask -TaskName $stem -TaskPath '\' -ErrorAction SilentlyContinue)) {
+            $failures.Add('unprotected machine-wide install created a Scheduled Task')
+        }
+
+        $uninstallExit = Invoke-UpdaterCli -ExePath $exePath -ArgumentList @('--uninstall', '--machine-wide') `
+            -LogFile $uninstallLog -Description "$Name uninstall"
+        if ($uninstallExit -ne 125) {
+            $failures.Add("unprotected machine-wide uninstall exit $uninstallExit, expected 125")
         }
 
         $passed = $failures.Count -eq 0
@@ -2052,11 +2141,14 @@ try {
     $elevated = Test-E2EProcessElevated
     if ($elevated) {
         $results.Add((Invoke-RegistrationScenario -SourceBin $MainBin -MachineWide $true))
+        $results.Add((Invoke-MachineWideUnprotectedPathScenario -SourceBin $MainBin))
         Write-Host '  SKIP  MachineWideUnelevated (process is elevated)'
         $results.Add(@{ Name = 'MachineWideUnelevated'; Passed = $true; Expected = 124; Got = $null; LogFailures = @(); Skipped = $true })
     } else {
         Write-Host '  SKIP  MachineWideRegistration (process is not elevated)'
         $results.Add(@{ Name = 'MachineWideRegistration'; Passed = $true; Expected = 200; Got = $null; LogFailures = @(); Skipped = $true })
+        Write-Host '  SKIP  MachineWideUnprotectedPath (process is not elevated)'
+        $results.Add(@{ Name = 'MachineWideUnprotectedPath'; Passed = $true; Expected = 125; Got = $null; LogFailures = @(); Skipped = $true })
         $results.Add((Invoke-MachineWideUnelevatedScenario -SourceBin $MainBin))
     }
 

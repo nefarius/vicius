@@ -410,7 +410,15 @@ namespace models
             const std::string& launchArgs = NV_CLI_BACKGROUND,
             registration::RegistrationScope scope = registration::RegistrationScope::CurrentUser) const;
 
-        [[nodiscard]] std::expected<void, std::string> RemoveScheduledTask() const;
+        [[nodiscard]] std::expected<void, std::string> RemoveScheduledTask(
+            registration::RegistrationScope scope = registration::RegistrationScope::CurrentUser) const;
+
+        /**
+         * \brief Confirms the running updater is installed on an administrator-protected
+         *        path on the Windows system drive, with no reparse points.
+         * \return Empty on success; unexpected error string on failure.
+         */
+        [[nodiscard]] std::expected<void, std::string> ValidateMachineWideRegistrationPath() const;
 
         /**
          * \brief Registers the updater executable in autostart for the given scope.

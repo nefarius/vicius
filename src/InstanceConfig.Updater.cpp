@@ -706,3 +706,22 @@ std::optional<int> models::InstanceConfig::TryRunSelfUpdaterBootstrap(HINSTANCE 
     }
     return 0;
 }
+
+std::expected<void, std::string> models::InstanceConfig::ValidateMachineWideRegistrationPath() const
+{
+    const auto self = ProtectRunningImage(appPath);
+    if (!self)
+    {
+        return std::unexpected(
+            "Machine-wide registration requires an administrator-protected installation path: " + self.error());
+    }
+
+    const auto shellPath = SystemVolumeDosPath(self->path);
+    if (!shellPath)
+    {
+        return std::unexpected(
+            "Machine-wide registration requires an installation on the Windows system drive: " + shellPath.error());
+    }
+
+    return {};
+}
