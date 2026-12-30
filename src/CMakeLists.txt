@@ -21,9 +21,12 @@ add_library(neflib UNKNOWN IMPORTED)
 set_target_properties(neflib PROPERTIES
   INTERFACE_INCLUDE_DIRECTORIES "${NEFLIB_INCLUDE_DIR}"
   IMPORTED_LOCATION "${NEFLIB_RELEASE}"
-  IMPORTED_LOCATION_DEBUG "${NEFLIB_DEBUG}"
 )
-if(NOT NEFLIB_DEBUG AND (CMAKE_CONFIGURATION_TYPES OR CMAKE_BUILD_TYPE STREQUAL "Debug"))
+if(NEFLIB_DEBUG)
+  set_property(TARGET neflib PROPERTY IMPORTED_LOCATION_DEBUG "${NEFLIB_DEBUG}")
+elseif(CMAKE_BUILD_TYPE MATCHES "^[Dd][Ee][Bb][Uu][Gg]$")
+  message(FATAL_ERROR "neflib Debug is not installed; use a triplet that includes Debug libraries.")
+elseif("Debug" IN_LIST CMAKE_CONFIGURATION_TYPES)
   message(STATUS "neflib Debug is not installed; only non-Debug builds are available with this triplet.")
 endif()
 
