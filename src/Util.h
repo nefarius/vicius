@@ -4,7 +4,8 @@ namespace util
 {
     std::filesystem::path GetImageBasePathW();
     semver::version GetVersionFromFile(const std::filesystem::path& filePath);
-    [[nodiscard]] std::expected<void, std::string> ParseCommandLineArguments(argh::parser& cmdl);
+    // Returns the ordered --add-header values that upstream argh would collapse.
+    [[nodiscard]] std::expected<std::vector<std::string>, std::string> ParseCommandLineArguments(argh::parser& cmdl);
     std::string trim(const std::string& str, const std::string& whitespace = " \t");
     bool icompare_pred(unsigned char a, unsigned char b);
     bool icompare(const std::string& a, const std::string& b);

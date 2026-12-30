@@ -199,6 +199,13 @@ int main()
                QuoteWindowsArgument(std::wstring_view(LR"(C:\Some Folder\)")) == LR"("C:\Some Folder\\")");
     ExpectTrue("slash before literal quote",
                QuoteWindowsArgument(std::string_view(R"(a\"b)")) == R"("a\\\"b")");
+    const std::vector<std::string> arguments{
+        "--add-header", "First=two words", "--other=unchanged", "--add-header=Second=a=b",
+        "--add-header", "--silent-update", "--add-header=First=another value"
+    };
+    ExpectTrue("repeatable options retain every value and preserve order",
+               updatercli::RepeatedOptionValues(arguments, "add-header") ==
+                   std::vector<std::string>{"First=two words", "Second=a=b", "First=another value"});
 
     using downloadfilename::Candidate;
     ExpectTrue("quoted attachment filename with semicolon",

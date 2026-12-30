@@ -95,7 +95,7 @@ namespace util
         return 0;
     }
 
-    std::expected<void, std::string> ParseCommandLineArguments(argh::parser& cmdl)
+    std::expected<std::vector<std::string>, std::string> ParseCommandLineArguments(argh::parser& cmdl)
     {
         int nArgs;
 
@@ -126,7 +126,8 @@ namespace util
         // we now have the same format as a classic main argv to parse
         cmdl.parse(nArgs, argv.data());
 
-        return {};
+        const auto args = std::span(narrow);
+        return updatercli::RepeatedOptionValues(args.empty() ? args : args.subspan(1), "add-header");
     }
 
     std::string trim(const std::string& str, const std::string& whitespace)

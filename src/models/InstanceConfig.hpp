@@ -194,7 +194,8 @@ namespace models
         InstanceConfig& operator=(const InstanceConfig&) = delete;
         InstanceConfig& operator=(InstanceConfig&&) = delete;
 
-        InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, PDWORD abortError);
+        InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl,
+                       const std::vector<std::string>& headerArgs, PDWORD abortError);
 
         ~InstanceConfig();
 

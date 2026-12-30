@@ -178,13 +178,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     });
 
 #if !defined(NDEBUG)
-    cmdl.add_params(NV_CLI_PARAM_SERVER_URL);
+    cmdl.add_params({NV_CLI_PARAM_SERVER_URL});
 #endif
 
-    if (const auto parseResult = util::ParseCommandLineArguments(cmdl); !parseResult)
+    const auto headerArgs = util::ParseCommandLineArguments(cmdl);
+    if (!headerArgs)
     {
         // TODO: better fallback action?
-        spdlog::critical("Failed to parse command line arguments: {}", parseResult.error());
+        spdlog::critical("Failed to parse command line arguments: {}", headerArgs.error());
         return NV_E_CLI_PARSING;
     }
 
@@ -199,7 +200,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     const auto curlppGuard = sg::make_scope_guard([] { curlpp::terminate(); });
 
     // updater configuration, defaults and app state
-    models::InstanceConfig cfg(hInstance, cmdl, &earlyAbortCode);
+    models::InstanceConfig cfg(hInstance, cmdl, *headerArgs, &earlyAbortCode);
 
     if (earlyAbortCode == NV_E_INVALID_MODULE_NAME)
     {
