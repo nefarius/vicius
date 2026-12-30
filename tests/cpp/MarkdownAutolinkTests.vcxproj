@@ -77,7 +77,7 @@
   </PropertyGroup>
   <PropertyGroup>
     <OutDir>$(ProjectDir)bin\$(Platform)\$(Configuration)\</OutDir>
-    <IntDir>$(Platform)\$(Configuration)\</IntDir>
+    <IntDir>$(Platform)\$(Configuration)\$(ProjectName)\</IntDir>
     <TargetName>MarkdownAutolinkTests</TargetName>
   </PropertyGroup>
   <ItemDefinitionGroup>

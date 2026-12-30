@@ -14,15 +14,23 @@ add_library(
   dllmain.cpp
   framework.h
 )
+set_target_properties(self-updater PROPERTIES OUTPUT_NAME selfupdater)
 target_link_libraries(
   self-updater
   PRIVATE
   argh
   fmt::fmt
   unofficial::curlpp::curlpp
+  advapi32
+  bcrypt
+  crypt32
+  iphlpapi
+  secur32
+  wintrust
+  ws2_32
 )
-target_compile_definitions(
-  self-updater
-  PRIVATE
-  DLL_EXPORTS
-)
+vicius_configure_windows_target(self-updater)
+target_compile_definitions(self-updater PRIVATE DLL_EXPORTS _WINDOWS _USRDLL)
+if(VICIUS_SELF_UPDATER_ALLOW_LOOPBACK_HTTP)
+  target_compile_definitions(self-updater PRIVATE NV_FLAGS_ALLOW_HTTP_DOWNLOAD)
+endif()

@@ -342,8 +342,8 @@ namespace
             {
                 if (disposition == Disposition::Invalid)
                     return std::unexpected("Invalid ZIP file disposition for '" + name + "'");
-                const auto normalized = setuppayload::NormalizeArchivePath(name);
-                if (!normalized || normalized->empty())
+                const auto normalized = setuppayload::NormalizeDispositionPath(name);
+                if (!normalized)
                     return std::unexpected("ZIP disposition must name a path strictly below the installation root");
                 auto path = ToWide(*normalized);
                 if (!path)

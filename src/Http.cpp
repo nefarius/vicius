@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Http.h"
+#include "HttpUrlPolicy.h"
 
 #include <charconv>
 #include <climits>
@@ -12,7 +13,8 @@
 namespace
 {
     using UniqueCurlSlist = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
-    using UniqueCurlUrl = std::unique_ptr<CURLU, decltype(&curl_url_cleanup)>;
+    using web::urlpolicy::ParseUrl;
+    using web::urlpolicy::UrlPart;
     using UniqueWinHttpHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
 
     struct ScopedWinHttpIeProxyConfig : WINHTTP_CURRENT_USER_IE_PROXY_CONFIG
@@ -53,44 +55,6 @@ namespace
         while (!value.empty() && isWhitespace(value.back())) value.remove_suffix(1);
         return value;
     }
-
-    UniqueCurlUrl ParseUrl(std::string_view url)
-    {
-        UniqueCurlUrl parsed(nullptr, curl_url_cleanup);
-        if (std::ranges::any_of(url, [](unsigned char ch) { return ch <= ' ' || ch == 0x7f || ch == '\\'; }))
-            return parsed;
-        const auto separator = url.find("://");
-        if (separator == std::string_view::npos || separator == 0 || separator + 3 == url.size() ||
-            url[separator + 3] == '/' || url[separator + 3] == '?' || url[separator + 3] == '#')
-            return parsed;
-
-        parsed.reset(curl_url());
-        if (parsed && curl_url_set(parsed.get(), CURLUPART_URL, std::string(url).c_str(),
-                                  CURLU_DISALLOW_USER) != CURLUE_OK)
-            parsed.reset();
-        return parsed;
-    }
-
-    std::string UrlPart(CURLU* url, CURLUPart part, unsigned int flags = 0)
-    {
-        char* value = nullptr;
-        const CURLUcode result = curl_url_get(url, part, &value, flags);
-        std::unique_ptr<char, decltype(&curl_free)> ownedValue(value, curl_free);
-        return result == CURLUE_OK ? std::string(ownedValue.get()) : std::string{};
-    }
-
-#if !defined(NDEBUG) || defined(NV_FLAGS_ALLOW_HTTP_DOWNLOAD)
-    bool IsExplicitLoopback(std::string_view url)
-    {
-        auto authority = url.substr(url.find("://") + 3);
-        authority = authority.substr(0, authority.find_first_of("/?#"));
-        // Check the literal host too: curl canonicalizes alternate IPv4 spellings.
-        const auto end = authority.starts_with('[') ? authority.find(']') + 1 : authority.find(':');
-        std::string host(authority.substr(0, end));
-        std::ranges::transform(host, host.begin(), LowerAscii);
-        return host == "localhost" || host == "127.0.0.1" || host == "[::1]";
-    }
-#endif
 
     std::wstring Utf8ToWide(const std::string& value)
     {
@@ -299,7 +263,8 @@ namespace
                 auto& context = *static_cast<CurlCallbacks*>(opaque);
                 if (size != 0 && count > (std::numeric_limits<size_t>::max)() / size) return 0;
                 const size_t bytes = size * count;
-                if (context.responseStatus != 200 && context.responseStatus != 206)
+                if (context.responseStatus != web::HttpStatus::Ok &&
+                    context.responseStatus != web::HttpStatus::PartialContent)
                     return bytes; // No error, proxy or redirect body may reach the destination.
                 if (!context.headersComplete) return 0;
                 return context.callbacks.write(context.responseStatus, context.result.headers,
@@ -329,23 +294,54 @@ namespace
 
 namespace web
 {
+    std::string_view HttpStatus::ReasonPhrase(long status) noexcept
+    {
+        switch (status)
+        {
+        case Ok: return "OK";
+        case 201: return "Created";
+        case 202: return "Accepted";
+        case 204: return "No Content";
+        case PartialContent: return "Partial Content";
+        case 301: return "Moved Permanently";
+        case 302: return "Found";
+        case 303: return "See Other";
+        case 304: return "Not Modified";
+        case 307: return "Temporary Redirect";
+        case 308: return "Permanent Redirect";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case NotFound: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
+        case 409: return "Conflict";
+        case 410: return "Gone";
+        case 416: return "Range Not Satisfiable";
+        case 422: return "Unprocessable Content";
+        case 429: return "Too Many Requests";
+        case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
+        case 504: return "Gateway Timeout";
+        default: return "Unknown";
+        }
+    }
+
     bool IsAllowedBrowserUrl(std::string_view url)
     {
-        return IsAllowedDownloadUrl(url);
+        return urlpolicy::AllowsBrowser(url);
     }
 
     bool IsAllowedDownloadUrl(std::string_view url, bool allowLoopbackHttp)
     {
-        const auto parsed = ParseUrl(url);
-        if (!parsed || UrlPart(parsed.get(), CURLUPART_HOST).empty()) return false;
-        const auto scheme = UrlPart(parsed.get(), CURLUPART_SCHEME);
-        if (scheme == "https") return true;
 #if !defined(NDEBUG) || defined(NV_FLAGS_ALLOW_HTTP_DOWNLOAD)
-        if (allowLoopbackHttp && scheme == "http" && IsExplicitLoopback(url)) return true;
+        return urlpolicy::AllowsDownload(url, allowLoopbackHttp);
 #else
         (void)allowLoopbackHttp;
+        return urlpolicy::AllowsDownload(url, false);
 #endif
-        return false;
     }
 
     std::string GetUrlHost(std::string_view url)

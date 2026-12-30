@@ -1,9 +1,32 @@
 #include "pch.h"
 #include <InstanceConfig.hpp>
 #include "Common.h"
+#include "Raii.h"
 
 #include <tlhelp32.h>
+#include <unordered_set>
 
+namespace
+{
+    std::wstring Lowercase(std::wstring_view value)
+    {
+        std::wstring lower(value);
+        if (!value.empty() && std::in_range<int>(value.size()))
+        {
+            const auto length = static_cast<int>(value.size());
+            if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE,
+                              value.data(), length, lower.data(), length, nullptr, nullptr, 0) == 0)
+                lower.assign(value);
+        }
+        return lower;
+    }
+
+    std::wstring ToWide(std::string_view value)
+    {
+        auto wide = ConvertUtf8ToWide(value);
+        return wide.empty() ? ConvertAnsiToWide(value) : wide;
+    }
+}
 
 bool models::InstanceConfig::HasProductBusyDetection() const
 {
@@ -41,19 +64,17 @@ std::expected<bool, std::string> models::InstanceConfig::IsProductInUse() const
 
     const auto& cfg = merged.productBusyDetection.value();
 
-    // Build lowercase set of image names for O(1) lookup
-    std::vector<std::string> lowerImageNames;
+    std::unordered_set<std::wstring> lowerImageNames;
     lowerImageNames.reserve(cfg.imageNames.size());
     for (const auto& name : cfg.imageNames)
     {
-        std::string lower = name;
-        std::transform(lower.begin(), lower.end(), lower.begin(),
-                       [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        lowerImageNames.push_back(std::move(lower));
+        if (auto wide = ToWide(name); !wide.empty())
+            lowerImageNames.insert(Lowercase(wide));
     }
 
     // Render executable path templates (if any) up front
-    std::vector<std::string> renderedPaths;
+    std::unordered_set<std::wstring> pathImageNames;
+    std::unordered_set<std::wstring> renderedPaths;
     if (cfg.executablePaths.has_value())
     {
         for (const auto& tpl : cfg.executablePaths.value())
@@ -61,23 +82,29 @@ std::expected<bool, std::string> models::InstanceConfig::IsProductInUse() const
             auto rendered = RenderInjaTemplate(tpl, {});
             if (!rendered)
                 return std::unexpected(rendered.error());
-            if (!rendered->empty())
-                renderedPaths.push_back(std::move(*rendered));
+            const auto path = Lowercase(ToWide(*rendered));
+            const auto separator = path.find_last_of(L"\\/");
+            const auto filename = std::wstring_view(path).substr(separator == std::wstring::npos ? 0 : separator + 1);
+            if (!filename.empty())
+            {
+                pathImageNames.emplace(filename);
+                renderedPaths.insert(path);
+            }
         }
     }
+    if (lowerImageNames.empty() && renderedPaths.empty())
+        return false;
 
-    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE)
+    const winapi::UniqueHandle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (!snapshot)
     {
         return std::unexpected(std::format("CreateToolhelp32Snapshot failed: {:#010x}",
                                            static_cast<uint32_t>(GetLastError())));
     }
-    auto snapshotGuard = sg::make_scope_guard([&] { CloseHandle(snapshot); });
-
     PROCESSENTRY32W entry = {};
     entry.dwSize = sizeof(PROCESSENTRY32W);
 
-    if (!Process32FirstW(snapshot, &entry))
+    if (!Process32FirstW(snapshot.get(), &entry))
     {
         if (GetLastError() == ERROR_NO_MORE_FILES)
         {
@@ -87,47 +114,53 @@ std::expected<bool, std::string> models::InstanceConfig::IsProductInUse() const
                                            static_cast<uint32_t>(GetLastError())));
     }
 
+    const DWORD ownPid = GetCurrentProcessId();
+    std::wstring imagePath;
     do
     {
-        // Convert wide image name to narrow for comparison
-        const std::string narrowName = ConvertWideToANSI(entry.szExeFile);
-        std::string lowerName = narrowName;
-        std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
-                       [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (entry.th32ProcessID == ownPid)
+            continue;
 
         // Selector 1: image base name (cheap, case-insensitive)
-        if (!lowerImageNames.empty())
+        const auto lowerName = Lowercase(entry.szExeFile);
+        if (lowerImageNames.contains(lowerName))
         {
-            const bool nameMatches = std::find(lowerImageNames.begin(), lowerImageNames.end(), lowerName)
-                                     != lowerImageNames.end();
-            if (nameMatches)
-            {
-                spdlog::debug("IsProductInUse: matched process by name '{}' (PID {})", narrowName, entry.th32ProcessID);
-                return true;
-            }
+            spdlog::debug("IsProductInUse: matched process by name '{}' (PID {})",
+                          ConvertWideToANSI(entry.szExeFile), entry.th32ProcessID);
+            return true;
         }
 
-        // Selector 2: full executable path (independent of selector 1 — evaluated for every process
-        // whenever executablePaths is configured, regardless of whether imageNames matched)
-        if (!renderedPaths.empty())
+        // Selector 2 is independent of imageNames: prefilter using the basename
+        // extracted from each rendered path, then require a full path match.
+        // A completely filled snapshot name may be truncated: don't rule it out.
+        if (renderedPaths.empty() ||
+            (!pathImageNames.contains(lowerName) && lowerName.size() < std::size(entry.szExeFile) - 1))
+            continue;
+
+        const winapi::UniqueHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID));
+        if (!process)
+            continue;
+        if (imagePath.empty())
+            imagePath.resize(MAX_PATH);
+        DWORD length = static_cast<DWORD>(imagePath.size());
+        if (!QueryFullProcessImageNameW(process.get(), 0, imagePath.data(), &length))
         {
-            const auto fullPath = nefarius::winapi::GetProcessFullPath<std::string>(entry.th32ProcessID);
-            if (fullPath)
-            {
-                const std::string& pathStr = std::get<std::string>(fullPath.value());
-                for (const auto& renderedPath : renderedPaths)
-                {
-                    if (_stricmp(pathStr.c_str(), renderedPath.c_str()) == 0)
-                    {
-                        spdlog::debug("IsProductInUse: matched process by path '{}' (PID {})",
-                                      pathStr, entry.th32ProcessID);
-                        return true;
-                    }
-                }
-            }
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || imagePath.size() >= 32768)
+                continue;
+            imagePath.resize(32768);
+            length = static_cast<DWORD>(imagePath.size());
+            if (!QueryFullProcessImageNameW(process.get(), 0, imagePath.data(), &length))
+                continue;
+        }
+        const std::wstring_view actual(imagePath.data(), length);
+        if (renderedPaths.contains(Lowercase(actual)))
+        {
+            spdlog::debug("IsProductInUse: matched process by path '{}' (PID {})",
+                          ConvertWideToANSI(std::wstring(actual)), entry.th32ProcessID);
+            return true;
         }
     }
-    while (Process32NextW(snapshot, &entry));
+    while (Process32NextW(snapshot.get(), &entry));
 
     return false;
 }

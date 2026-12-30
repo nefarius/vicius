@@ -1,4 +1,9 @@
+#include "DownloadFilename.h"
+#include "PostponeWindow.h"
 #include "SetupPayload.h"
+#include "UpdateTrustPolicy.h"
+#include "WindowsCommandLine.h"
+#include "WindowsVersion.h"
 
 #include <cstdio>
 #include <initializer_list>
@@ -183,6 +188,67 @@ int main()
     ExpectNone("ZIP path must not use a device name", NormalizeArchivePath("assets/NUL.txt"));
     ExpectNone("ZIP path must not use a stream", NormalizeArchivePath("assets/data.txt:metadata"));
     ExpectNone("ZIP name must not alias trailing spaces", NormalizeArchivePath("assets/data.txt "));
+    ExpectNone("DeleteIfPresent cannot name the install root", setuppayload::NormalizeDispositionPath("."));
+    ExpectNone("DeleteIfPresent cannot escape the install root", setuppayload::NormalizeDispositionPath("../other"));
+    ExpectEq("DeleteIfPresent names ordinary child paths",
+             setuppayload::NormalizeDispositionPath("./assets\\obsolete.txt"), "assets/obsolete.txt");
+
+    using winapi::QuoteWindowsArgument;
+    ExpectTrue("empty argv element", QuoteWindowsArgument(std::string_view{}) == "\"\"");
+    ExpectTrue("spaces in argv element", QuoteWindowsArgument(std::string_view("two words")) == R"("two words")");
+    ExpectTrue("trailing slashes before closing quote",
+               QuoteWindowsArgument(std::wstring_view(LR"(C:\Some Folder\)")) == LR"("C:\Some Folder\\")");
+    ExpectTrue("slash before literal quote",
+               QuoteWindowsArgument(std::string_view(R"(a\"b)")) == R"("a\\\"b")");
+    const std::vector<std::string> arguments{
+        "--add-header", "First=two words", "--other=unchanged", "--add-header=Second=a=b",
+        "--add-header", "--silent-update", "--add-header=First=another value"
+    };
+    ExpectTrue("repeatable options retain every value and preserve order",
+               updatercli::RepeatedOptionValues(arguments, "add-header") ==
+                   std::vector<std::string>{"First=two words", "Second=a=b", "First=another value"});
+
+    using downloadfilename::Candidate;
+    ExpectTrue("quoted attachment filename with semicolon",
+               Candidate(R"(attachment; FileName = "setup;preview.exe")") == "setup;preview.exe");
+    ExpectFalse("ambiguous attachment filename",
+                Candidate("attachment; filename=first.exe; filename=second.exe").has_value());
+    ExpectFalse("unterminated quoted filename", Candidate("attachment; filename=\"setup.exe").has_value());
+    ExpectFalse("attachment filename must be a basename", Candidate("attachment; filename=dir/setup.exe").has_value());
+    ExpectFalse("attachment filename cannot end in a Windows aliasing dot",
+                Candidate("attachment; filename=setup.exe.").has_value());
+
+    constexpr auto now = postpone::WindowTicks * 2;
+    ExpectTrue("postpone at current time", postpone::IsTimestampInPostponeWindow(now, now));
+    ExpectTrue("one tick before postpone expiry",
+               postpone::IsTimestampInPostponeWindow(now - postpone::WindowTicks + 1, now));
+    ExpectFalse("postpone expires at exactly 24h",
+                postpone::IsTimestampInPostponeWindow(now - postpone::WindowTicks, now));
+    ExpectFalse("future postpone timestamp", postpone::IsTimestampInPostponeWindow(now + 1, now));
+    ExpectFalse("future reading does not underflow", postpone::IsTimestampInPostponeWindow(1, 0));
+
+    std::string version = "v2026.08.09.0042";
+    windowsversion::Normalize(version);
+    ExpectTrue("four-part Windows version becomes numeric build metadata", version == "2026.8.9+42");
+    ExpectTrue("revisions compare numerically", windowsversion::CompareRevisions("10", "9") > 0);
+    ExpectTrue("omitted and zero revisions compare equal", windowsversion::CompareRevisions("", "0") == 0);
+    ExpectTrue("nonnumeric metadata does not become a revision", windowsversion::CompareRevisions("12.preview", "1") < 0);
+    ExpectTrue("overflow is not a revision", windowsversion::Revision("18446744073709551616") == 0);
+
+    struct Pins
+    {
+        std::optional<std::string> subjectName, issuerName, serialNumber, thumbprintSha1, thumbprintSha256;
+    } pins{};
+    ExpectFalse("omitted pins are not pins", updatetrust::HasAnyPin(pins));
+    pins.subjectName = "";
+    pins.thumbprintSha256 = "";
+    ExpectFalse("empty pin values are not pins", updatetrust::HasAnyPin(pins));
+    pins.issuerName = "Test publisher";
+    ExpectTrue("non-empty issuer is a pin", updatetrust::HasAnyPin(pins));
+    ExpectTrue("verified remote manifest may override", updatetrust::AllowsRemoteOverrides(true, false, false));
+    ExpectFalse("unsigned remote manifest cannot override", updatetrust::AllowsRemoteOverrides(false, false, false));
+    ExpectFalse("strict local verification cannot be overridden", updatetrust::AllowsRemoteOverrides(true, true, false));
+    ExpectFalse("local authority cannot be overridden", updatetrust::AllowsRemoteOverrides(true, false, true));
 
     if (g_failed != 0)
     {

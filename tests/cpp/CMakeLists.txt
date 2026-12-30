@@ -1,11 +1,44 @@
-add_executable(
-  MarkdownAutolinkTests
-  MarkdownAutolinkTests.cpp
-  "${CMAKE_SOURCE_DIR}/src/md4c.c"
-  "${CMAKE_SOURCE_DIR}/src/MarkdownParserFlags.h"
-)
-target_include_directories(
-  MarkdownAutolinkTests
-  PRIVATE
-  "${CMAKE_SOURCE_DIR}/src"
-)
+set(VICIUS_TEST_SOURCE_DIR "${PROJECT_SOURCE_DIR}/src")
+
+add_executable(MarkdownAutolinkTests MarkdownAutolinkTests.cpp "${VICIUS_TEST_SOURCE_DIR}/md4c.c")
+add_executable(SetupPayloadTests SetupPayloadTests.cpp)
+
+foreach(test_target IN ITEMS MarkdownAutolinkTests SetupPayloadTests)
+  target_include_directories(${test_target} PRIVATE "${VICIUS_TEST_SOURCE_DIR}")
+  add_test(NAME ${test_target} COMMAND ${test_target})
+endforeach()
+
+# The updater build already requires curl and sodium; portable tests can skip
+# these suites when the respective development packages are unavailable.
+if(NOT VICIUS_TESTS_ONLY)
+  find_package(CURL REQUIRED)
+  find_package(unofficial-sodium CONFIG REQUIRED)
+  set(vicius_test_curl CURL::libcurl)
+  set(vicius_test_sodium unofficial-sodium::sodium)
+else()
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(ViciusTestCurl QUIET IMPORTED_TARGET libcurl)
+    if(TARGET PkgConfig::ViciusTestCurl)
+      set(vicius_test_curl PkgConfig::ViciusTestCurl)
+    endif()
+    pkg_check_modules(ViciusTestSodium QUIET IMPORTED_TARGET libsodium)
+    if(TARGET PkgConfig::ViciusTestSodium)
+      set(vicius_test_sodium PkgConfig::ViciusTestSodium)
+    endif()
+  endif()
+endif()
+
+if(vicius_test_sodium)
+  add_executable(MinisignEnvelopeTests MinisignEnvelopeTests.cpp)
+  target_include_directories(MinisignEnvelopeTests PRIVATE "${VICIUS_TEST_SOURCE_DIR}")
+  target_link_libraries(MinisignEnvelopeTests PRIVATE ${vicius_test_sodium})
+  add_test(NAME MinisignEnvelopeTests COMMAND MinisignEnvelopeTests)
+endif()
+
+if(vicius_test_curl)
+  add_executable(HttpUrlPolicyTests HttpUrlPolicyTests.cpp)
+  target_include_directories(HttpUrlPolicyTests PRIVATE "${VICIUS_TEST_SOURCE_DIR}")
+  target_link_libraries(HttpUrlPolicyTests PRIVATE ${vicius_test_curl})
+  add_test(NAME HttpUrlPolicyTests COMMAND HttpUrlPolicyTests)
+endif()

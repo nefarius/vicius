@@ -1,6 +1,9 @@
 #include "pch.h"
 #include "Util.h"
 #include "Http.h"
+#include "WindowsCommandLine.h"
+#include "WindowsVersion.h"
+#include <array>
 #include <Shlobj.h>
 #include <Msi.h>
 #pragma comment(lib, "msi.lib")
@@ -75,25 +78,10 @@ namespace util
 
         // Equal so far: break the tie on the numeric build metadata, which is where
         // toSemVerCompatible() parks the optional 4th ("revision") version segment.
-        const auto numericBuildMeta = [](const semver::version& v) -> uint64_t
-        {
-            const std::string& meta = v.build_meta();
-            if (meta.empty() || !std::ranges::all_of(meta, [](unsigned char c) { return std::isdigit(c) != 0; }))
-            {
-                return 0; // absent or non-numeric build metadata counts as revision 0
-            }
-            try { return std::stoull(meta); }
-            catch (...) { return 0; }
-        };
-
-        const uint64_t ra = numericBuildMeta(a);
-        const uint64_t rb = numericBuildMeta(b);
-        if (ra < rb) return -1;
-        if (ra > rb) return 1;
-        return 0;
+        return windowsversion::CompareRevisions(a.build_meta(), b.build_meta());
     }
 
-    std::expected<void, std::string> ParseCommandLineArguments(argh::parser& cmdl)
+    std::expected<std::vector<std::string>, std::string> ParseCommandLineArguments(argh::parser& cmdl)
     {
         int nArgs;
 
@@ -124,7 +112,8 @@ namespace util
         // we now have the same format as a classic main argv to parse
         cmdl.parse(nArgs, argv.data());
 
-        return {};
+        const auto args = std::span(narrow);
+        return updatercli::RepeatedOptionValues(args.empty() ? args : args.subspan(1), "add-header");
     }
 
     std::string trim(const std::string& str, const std::string& whitespace)
@@ -164,21 +153,7 @@ namespace util
     void toSemVerCompatible(std::string& s)
     {
         const auto notSemver = s;
-        // v1.2.3 -> 1.2.3
-        if (s.starts_with("v"))
-        {
-            s.erase(s.begin());
-        }
-        // for 4 digit version we gonna cheat and convert it to a valid semantic version
-        if (std::ranges::count_if(s, [](char c) { return c == '.'; }) > 2)
-        {
-            s = std::regex_replace(s, std::regex(R"((\d*)\.(\d*)\.(\d*)\.(\d*))"), "$1.$2.$3+$4");
-        }
-        // Convert traditional non-semver RC/alphas/betas to semver, e.g. `1.0.0-rc1` -> `1.0.0-rc.1`
-        s = std::regex_replace(s, std::regex(R"(([a-zA-Z_]+)(\d+))"), "$1.$2");
-        // Leading zeroes (e.g. in dates like 2024.08.28) aren't valid in semver
-        s = std::regex_replace(s, std::regex(R"(\b0*(\d+))"), "$1");
-
+        windowsversion::Normalize(s);
         spdlog::debug("raw version `{}` -> semver string `{}`", notSemver, s);
     }
 
@@ -312,7 +287,7 @@ namespace winapi
     bool IsMsiExecErrorCode(DWORD errorCode)
     {
         // https://learn.microsoft.com/en-us/windows/win32/msi/error-codes
-        std::vector<DWORD> codes{ERROR_INVALID_DATA,
+        static constexpr auto codes = std::to_array<DWORD>({ERROR_INVALID_DATA,
                                  ERROR_INVALID_PARAMETER,
                                  ERROR_CALL_NOT_IMPLEMENTED,
                                  ERROR_APPHELP_BLOCK,
@@ -369,7 +344,7 @@ namespace winapi
                                  ERROR_INSTALL_SERVICE_SAFEBOOT,
                                  ERROR_ROLLBACK_DISABLED,
                                  ERROR_INSTALL_REJECTED,
-                                 ERROR_SUCCESS_REBOOT_REQUIRED};
+                                 ERROR_SUCCESS_REBOOT_REQUIRED});
 
         return std::ranges::find(codes, errorCode) != codes.end();
     }
@@ -758,33 +733,6 @@ namespace winapi
 
     std::string QuoteArg(const std::string& arg)
     {
-        std::string out;
-        out.reserve(arg.size() + 4);
-        out += '"';
-        size_t backslashes = 0;
-        for (const char c : arg)
-        {
-            if (c == '\\')
-            {
-                ++backslashes;
-            }
-            else if (c == '"')
-            {
-                // Double any preceding backslashes, then escape the quote.
-                out.append(backslashes * 2, '\\');
-                out += "\\\"";
-                backslashes = 0;
-            }
-            else
-            {
-                out.append(backslashes, '\\');
-                out += c;
-                backslashes = 0;
-            }
-        }
-        // Double trailing backslashes (they precede the closing quote).
-        out.append(backslashes * 2, '\\');
-        out += '"';
-        return out;
+        return QuoteWindowsArgument(std::string_view(arg));
     }
 }

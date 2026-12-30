@@ -204,7 +204,8 @@ namespace
     }
 }
 
-models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, PDWORD abortError)
+models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl,
+                                       const std::vector<std::string>& headerArgs, PDWORD abortError)
     : appInstance(hInstance)
 {
     //
@@ -505,9 +506,9 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
     spdlog::debug("authority = {}", magic_enum::enum_name(authority));
 
     // parse optional additional HTTP headers
-    for (const auto& param : cmdl.params("add-header"))
+    for (const auto& param : headerArgs)
     {
-        const auto header = ParseAdditionalHeader(param.second);
+        const auto header = ParseAdditionalHeader(param);
         if (!header)
         {
             spdlog::warn("Ignoring --add-header argument: {}", header.error());

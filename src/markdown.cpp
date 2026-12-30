@@ -78,6 +78,8 @@ struct changelog final : imgui_md
     std::map<std::string, CachedImage> images;
     std::map<std::string, FailedImage> imageFailures;
     std::map<std::string, std::future<std::optional<D3DResource>>> imageDownloadTasks;
+    std::optional<Clock::time_point> visibleRetry;
+    int lastImageUpdateFrame = -1;
     const models::InstanceConfig* config = nullptr;
     std::stop_source downloadStop;
     bool shuttingDown = false;
@@ -132,7 +134,7 @@ struct changelog final : imgui_md
         std::string body;
         auto transfer = web::StreamHttpGet(url, opts, {
             .write = [&](long status, const web::HttpHeaders& headers, std::string_view bytes) {
-                if (stop.stop_requested() || status != httplib::OK_200 ||
+                if (stop.stop_requested() || status != web::HttpStatus::Ok ||
                     !IsImageContentType(headers) || bytes.size() > MaxImageBytes - body.size())
                     return false;
                 body.append(bytes);
@@ -145,7 +147,7 @@ struct changelog final : imgui_md
         });
 
         if (stop.stop_requested() || !transfer || transfer->transferCode != CURLE_OK ||
-            transfer->httpCode != httplib::OK_200 || body.empty() || !IsImageContentType(transfer->headers))
+            transfer->httpCode != web::HttpStatus::Ok || body.empty() || !IsImageContentType(transfer->headers))
             return std::nullopt;
 
         const winapi::ScopedComInit apartment(COINIT_MULTITHREADED);
@@ -174,6 +176,11 @@ struct changelog final : imgui_md
 
     void CollectFinishedDownloads()
     {
+        const int frame = ImGui::GetFrameCount();
+        if (lastImageUpdateFrame == frame)
+            return;
+        lastImageUpdateFrame = frame;
+        visibleRetry.reset();
         for (auto it = imageDownloadTasks.begin(); it != imageDownloadTasks.end();)
         {
             if (it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
@@ -186,7 +193,7 @@ struct changelog final : imgui_md
             {
                 if (auto resource = task.mapped().get())
                 {
-                    images.emplace(task.key(), CachedImage{std::move(*resource), ImGui::GetFrameCount()});
+                    images.emplace(task.key(), CachedImage{std::move(*resource), frame});
                     imageFailures.erase(task.key());
                     continue;
                 }
@@ -197,6 +204,26 @@ struct changelog final : imgui_md
             }
             imageFailures.at(task.key()).retryAfter = Clock::now() + RetryDelay;
         }
+    }
+
+    void ScheduleRetry(Clock::time_point when)
+    {
+        if (!visibleRetry || when < *visibleRetry)
+            visibleRetry = when;
+    }
+
+    std::optional<std::chrono::milliseconds> ImageRedrawDelay() const
+    {
+        using namespace std::chrono;
+        std::optional<milliseconds> delay;
+        if (!imageDownloadTasks.empty())
+            delay = milliseconds(100);
+        if (visibleRetry)
+        {
+            const auto retryDelay = (std::max)(milliseconds::zero(), ceil<milliseconds>(*visibleRetry - Clock::now()));
+            delay = delay ? (std::min)(*delay, retryDelay) : retryDelay;
+        }
+        return delay;
     }
 
     const D3DResource* GetImageTexture(const std::string& url)
@@ -222,8 +249,16 @@ struct changelog final : imgui_md
                 return nullptr;
             }
         }
-        else if (failure->second.attempts >= MaxAttempts || Clock::now() < failure->second.retryAfter)
-            return nullptr;
+        else
+        {
+            if (failure->second.attempts >= MaxAttempts)
+                return nullptr;
+            if (Clock::now() < failure->second.retryAfter)
+            {
+                ScheduleRetry(failure->second.retryAfter);
+                return nullptr;
+            }
+        }
 
         if (images.size() + imageDownloadTasks.size() >= MaxCachedTextures)
         {
@@ -250,6 +285,8 @@ struct changelog final : imgui_md
         {
             imageDownloadTasks.erase(task);
             failure->second.retryAfter = Clock::now() + RetryDelay;
+            if (failure->second.attempts < MaxAttempts)
+                ScheduleRetry(failure->second.retryAfter);
             spdlog::warn("Could not start Markdown image task");
         }
         return nullptr;
@@ -265,6 +302,7 @@ struct changelog final : imgui_md
         }
         imageDownloadTasks.clear();
         images.clear();
+        visibleRetry.reset();
         if (!shuttingDown)
             downloadStop = std::stop_source{};
     }
@@ -312,6 +350,16 @@ void markdown::RenderChangelog(const std::string& markdown, const models::Instan
     renderer.config = &config;
     const auto clearConfig = sg::make_scope_guard([&renderer]() noexcept { renderer.config = nullptr; });
     renderer.print(markdown.data(), markdown.data() + markdown.size());
+}
+
+void markdown::UpdateImages()
+{
+    GetChangelogInstance().CollectFinishedDownloads();
+}
+
+std::optional<std::chrono::milliseconds> markdown::ImageRedrawDelay()
+{
+    return GetChangelogInstance().ImageRedrawDelay();
 }
 
 void markdown::Shutdown()

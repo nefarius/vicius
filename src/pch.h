@@ -20,10 +20,6 @@
 //
 // ImGui, Fonts
 //
-#if 0
-#include "ImGuiConfig.h"
-#define IMGUI_USER_CONFIG "ImGuiConfig.h"
-#endif
 #include "imgui.h"
 #include "imgui_freetype.h"
 #include "IconsForkAwesome.h"
@@ -33,7 +29,7 @@
 //
 // Utility packages
 //
-#include "argh.h"
+#include <argh.h>
 #include <semver/semver.hpp>
 #include <magic_enum/magic_enum.hpp>
 #include <winreg/WinReg.hpp>
@@ -42,7 +38,6 @@
 #include <hash-library/sha256.h>
 #include <scope_guard.hpp>
 #include <nlohmann/json.hpp>
-#include <httplib.h>
 
 //
 // Logging

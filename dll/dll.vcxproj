@@ -99,32 +99,18 @@
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <TargetName>selfupdater_orig</TargetName>
-    <OutDir>$(SolutionDir)src\selfupdater\$(PlatformShortName)\</OutDir>
-    <RunCodeAnalysis Condition="'$(CI)'==''">true</RunCodeAnalysis>
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'">
+    <ViciusSelfUpdaterResourceSubdir>debug\</ViciusSelfUpdaterResourceSubdir>
   </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
-    <TargetName>selfupdater_orig</TargetName>
-    <OutDir>$(SolutionDir)src\selfupdater\$(PlatformShortName)\</OutDir>
+  <PropertyGroup Condition="'$(ViciusSelfUpdaterAllowLoopbackHttp)'=='true'">
+    <ViciusSelfUpdaterResourceSubdir>$(ViciusSelfUpdaterResourceSubdir)e2e\</ViciusSelfUpdaterResourceSubdir>
+    <IntDir>$(IntDir)e2e\</IntDir>
   </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
-    <TargetName>selfupdater_orig</TargetName>
-    <OutDir>$(SolutionDir)src\selfupdater\$(PlatformShortName)\</OutDir>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <TargetName>selfupdater_orig</TargetName>
-    <OutDir>$(SolutionDir)src\selfupdater\$(PlatformShortName)\</OutDir>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
-    <TargetName>selfupdater_orig</TargetName>
-    <OutDir>$(SolutionDir)src\selfupdater\$(PlatformShortName)\</OutDir>
-    <RunCodeAnalysis Condition="'$(CI)'==''">true</RunCodeAnalysis>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
-    <TargetName>selfupdater_orig</TargetName>
-    <OutDir>$(SolutionDir)src\selfupdater\$(PlatformShortName)\</OutDir>
-    <RunCodeAnalysis Condition="'$(CI)'==''">true</RunCodeAnalysis>
+  <PropertyGroup>
+    <!-- Embed the linker output directly: UPX cannot pack CFG images without stripping CFG. -->
+    <TargetName>selfupdater</TargetName>
+    <OutDir>$(SolutionDir)src\selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)</OutDir>
+    <RunCodeAnalysis Condition="'$(Configuration)'=='Release' And '$(CI)'==''">true</RunCodeAnalysis>
   </PropertyGroup>
   <PropertyGroup Label="Vcpkg">
     <VcpkgEnableManifest>true</VcpkgEnableManifest>
@@ -170,7 +156,7 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>WIN32;_DEBUG;DLL_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;DLL_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <LanguageStandard>stdcpplatest</LanguageStandard>
@@ -212,7 +198,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>WIN32;NDEBUG;DLL_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;DLL_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <LanguageStandard>stdcpplatest</LanguageStandard>
@@ -269,18 +255,24 @@
     </Link>
   </ItemDefinitionGroup>
   <!-- E2E-only; keep the HTTP-capable binary and incremental state out of the production resource directory. -->
-  <PropertyGroup Condition="'$(ViciusSelfUpdaterAllowLoopbackHttp)'=='true'">
-    <OutDir>$(SolutionDir)src\selfupdater\$(PlatformShortName)\e2e\</OutDir>
-    <IntDir>$(IntDir)e2e\</IntDir>
-  </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(ViciusSelfUpdaterAllowLoopbackHttp)'=='true'">
     <ClCompile>
       <PreprocessorDefinitions>NV_FLAGS_ALLOW_HTTP_DOWNLOAD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup>
+    <ClCompile>
+      <ControlFlowGuard>Guard</ControlFlowGuard>
+      <PreprocessorDefinitions>WINVER=0x0A00;_WIN32_WINNT=0x0A00;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <Link>
-      <AdditionalOptions>/DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalDependencies>wintrust.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/guard:cf /DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Platform)'=='x64'">
+    <Link>
+      <AdditionalOptions>/CETCOMPAT %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -298,8 +290,4 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
-  <Target Name="PostBuild" AfterTargets="PostBuildEvent">
-    <!-- Resolve (or auto-install) UPX then pack the DLL; ARM64 gets a verbatim copy -->
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\ensure-upx.ps1&quot; -Pack -InputFile &quot;$(TargetPath)&quot; -OutputFile &quot;$(OutDir)selfupdater.dll&quot; -Platform &quot;$(Platform)&quot;" />
-  </Target>
 </Project>

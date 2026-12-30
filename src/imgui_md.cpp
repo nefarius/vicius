@@ -33,38 +33,7 @@ extern float g_scaleFactor;
 
 imgui_md::imgui_md()
 {
-	m_md.abi_version = 0;
-
-	m_md.flags = markdown::ParserFlags;
-
-	m_md.enter_block = [](MD_BLOCKTYPE t, void* d, void* u) {
-		return ((imgui_md*)u)->block(t, d, true);
-	};
-
-	m_md.leave_block = [](MD_BLOCKTYPE t, void* d, void* u) {
-		return ((imgui_md*)u)->block(t, d, false);
-	};
-
-	m_md.enter_span = [](MD_SPANTYPE t, void* d, void* u) {
-		return ((imgui_md*)u)->span(t, d, true);
-	};
-
-	m_md.leave_span = [](MD_SPANTYPE t, void* d, void* u) {
-		return ((imgui_md*)u)->span(t, d, false);
-	};
-
-	m_md.text = [](MD_TEXTTYPE t, const MD_CHAR* text, MD_SIZE size, void* u) {
-		return ((imgui_md*)u)->text(t, text, text + size);
-	};
-
-	m_md.debug_log = nullptr;
-
-	m_md.syntax = nullptr;
-
-	////////////////////////////////////////////////////////////////////////////
-
 	m_table_last_pos = ImVec2(0, 0);
-
 }
 
 
@@ -759,6 +728,142 @@ int imgui_md::span(MD_SPANTYPE type, void* d, bool e)
 	return 0;
 }
 
+namespace
+{
+	struct OwnedAttribute
+	{
+		explicit OwnedAttribute(const MD_ATTRIBUTE& attribute) : has_text(attribute.text != nullptr)
+		{
+			if (has_text)
+				text.assign(attribute.text, attribute.size);
+			if (attribute.substr_offsets && attribute.substr_types)
+			{
+				offsets.push_back(0);
+				while (offsets.back() < attribute.size)
+				{
+					const auto i = types.size();
+					types.push_back(attribute.substr_types[i]);
+					offsets.push_back(attribute.substr_offsets[i + 1]);
+				}
+			}
+		}
+
+		MD_ATTRIBUTE view() const
+		{
+			return {has_text ? text.data() : nullptr, static_cast<MD_SIZE>(text.size()),
+				types.empty() ? nullptr : types.data(), offsets.empty() ? nullptr : offsets.data()};
+		}
+
+		bool has_text;
+		std::string text;
+		std::vector<MD_TEXTTYPE> types;
+		std::vector<MD_OFFSET> offsets;
+	};
+}
+
+int imgui_md::parse_document()
+{
+	static constexpr auto block_event = [](MD_BLOCKTYPE type, void* detail, imgui_md& self, bool enter) {
+		const auto copy = [&]<typename Detail>() {
+			self.m_events.emplace_back([type, enter, value = *static_cast<const Detail*>(detail)](imgui_md& renderer) {
+				auto data = value;
+				renderer.block(type, &data, enter);
+			});
+		};
+		switch (type) {
+		case MD_BLOCK_UL: copy.template operator()<MD_BLOCK_UL_DETAIL>(); break;
+		case MD_BLOCK_OL: copy.template operator()<MD_BLOCK_OL_DETAIL>(); break;
+		case MD_BLOCK_LI: copy.template operator()<MD_BLOCK_LI_DETAIL>(); break;
+		case MD_BLOCK_H: copy.template operator()<MD_BLOCK_H_DETAIL>(); break;
+		case MD_BLOCK_TABLE: copy.template operator()<MD_BLOCK_TABLE_DETAIL>(); break;
+		case MD_BLOCK_TH:
+		case MD_BLOCK_TD: copy.template operator()<MD_BLOCK_TD_DETAIL>(); break;
+		case MD_BLOCK_CODE: {
+			const auto& code = *static_cast<const MD_BLOCK_CODE_DETAIL*>(detail);
+			self.m_events.emplace_back([enter, info = OwnedAttribute(code.info),
+				lang = OwnedAttribute(code.lang), fence = code.fence_char](imgui_md& renderer) {
+				MD_BLOCK_CODE_DETAIL data{info.view(), lang.view(), fence};
+				renderer.block(MD_BLOCK_CODE, &data, enter);
+			});
+			break;
+		}
+		default:
+			self.m_events.emplace_back([type, enter](imgui_md& renderer) { renderer.block(type, nullptr, enter); });
+			break;
+		}
+	};
+	static constexpr auto span_event = [](MD_SPANTYPE type, void* detail, imgui_md& self, bool enter) {
+		switch (type) {
+		case MD_SPAN_A: {
+			const auto& link = *static_cast<const MD_SPAN_A_DETAIL*>(detail);
+			self.m_events.emplace_back([enter, href = OwnedAttribute(link.href),
+				title = OwnedAttribute(link.title), autolink = link.is_autolink](imgui_md& renderer) {
+				MD_SPAN_A_DETAIL data{href.view(), title.view(), autolink};
+				renderer.span(MD_SPAN_A, &data, enter);
+			});
+			break;
+		}
+		case MD_SPAN_IMG: {
+			const auto& image = *static_cast<const MD_SPAN_IMG_DETAIL*>(detail);
+			self.m_events.emplace_back([enter, src = OwnedAttribute(image.src),
+				title = OwnedAttribute(image.title)](imgui_md& renderer) {
+				MD_SPAN_IMG_DETAIL data{src.view(), title.view()};
+				renderer.span(MD_SPAN_IMG, &data, enter);
+			});
+			break;
+		}
+		case MD_SPAN_WIKILINK: {
+			const auto& link = *static_cast<const MD_SPAN_WIKILINK_DETAIL*>(detail);
+			self.m_events.emplace_back([enter, target = OwnedAttribute(link.target)](imgui_md& renderer) {
+				MD_SPAN_WIKILINK_DETAIL data{target.view()};
+				renderer.span(MD_SPAN_WIKILINK, &data, enter);
+			});
+			break;
+		}
+		default:
+			self.m_events.emplace_back([type, enter](imgui_md& renderer) { renderer.span(type, nullptr, enter); });
+			break;
+		}
+	};
+
+	// No C++ exception may escape through MD4C's C callbacks. On failure,
+	// discard the incomplete tape, so no unmatched ImGui stack pushes replay.
+	static constexpr auto record = [](auto action, auto type, void* detail, void* userdata, bool enter) {
+		try {
+			action(type, detail, *static_cast<imgui_md*>(userdata), enter);
+			return 0;
+		} catch (...) {
+			return -1;
+		}
+	};
+	const MD_PARSER parser{
+		.abi_version = 0,
+		.flags = markdown::ParserFlags,
+		.enter_block = [](MD_BLOCKTYPE t, void* d, void* u) { return record(block_event, t, d, u, true); },
+		.leave_block = [](MD_BLOCKTYPE t, void* d, void* u) { return record(block_event, t, d, u, false); },
+		.enter_span = [](MD_SPANTYPE t, void* d, void* u) { return record(span_event, t, d, u, true); },
+		.leave_span = [](MD_SPANTYPE t, void* d, void* u) { return record(span_event, t, d, u, false); },
+		.text = [](MD_TEXTTYPE type, const MD_CHAR* str, MD_SIZE size, void* u) {
+			try {
+				auto& self = *static_cast<imgui_md*>(u);
+				const auto offset = self.m_event_text.size();
+				if (size)
+					self.m_event_text.append(str, size);
+				self.m_events.emplace_back([type, offset, size](imgui_md& renderer) {
+					const auto* begin = renderer.m_event_text.data() + offset;
+					renderer.text(type, begin, begin + size);
+				});
+				return 0;
+			} catch (...) {
+				return -1;
+			}
+		},
+		.debug_log = nullptr,
+		.syntax = nullptr
+	};
+	return md_parse(m_document.data(), static_cast<MD_SIZE>(m_document.size()), &parser, this);
+}
+
 int imgui_md::print(const char* str, const char* str_end)
 {
 	m_href.clear();
@@ -779,12 +884,24 @@ int imgui_md::print(const char* str, const char* str_end)
 	const auto size = static_cast<size_t>(str_end - str);
 	if (size > (std::numeric_limits<MD_SIZE>::max)())
 		return -1;
-	const int result = md_parse(str, static_cast<MD_SIZE>(size), &m_md, this);
+	const std::string_view document(str, size);
+	if (m_document != document) {
+		m_document.assign(document);
+		m_events.clear();
+		m_event_text.clear();
+		m_parse_result = parse_document();
+		if (m_parse_result != 0) {
+			m_events.clear();
+			m_event_text.clear();
+		}
+	}
+	for (const auto& event : m_events)
+		event(*this);
 	while (!m_div_stack.empty()) {
 		html_div(m_div_stack.back(), false);
 		m_div_stack.pop_back();
 	}
-	return result;
+	return m_parse_result;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -12,6 +12,15 @@
 
 namespace web
 {
+    namespace HttpStatus
+    {
+        inline constexpr long Ok = 200;
+        inline constexpr long PartialContent = 206;
+        inline constexpr long NotFound = 404;
+
+        [[nodiscard]] std::string_view ReasonPhrase(long status) noexcept;
+    }
+
     /**
      * \brief Payload returned by a successful HttpGet call.
      *

@@ -1,7 +1,9 @@
 #include "pch.h"
+#include "DownloadFilename.h"
 #include "Http.h"
 #include "Util.h"
 #include "SetupPayload.h"
+#include "UpdateTrustPolicy.h"
 #include "InstanceConfig.hpp"
 
 #include <charconv>
@@ -12,13 +14,6 @@
 namespace
 {
     namespace fs = std::filesystem;
-
-    std::string_view Trim(std::string_view value)
-    {
-        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
-        while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
-        return value;
-    }
 
     std::string_view Header(const web::HttpHeaders& headers, const char* name)
     {
@@ -71,19 +66,15 @@ namespace
                                     static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
     }
 
-    std::optional<fs::path> SanitizeAttachmentName(std::string_view name)
+    std::optional<fs::path> AttachmentName(std::string_view disposition)
     {
-        if (name.size() >= 2 && name.front() == '"' && name.back() == '"')
-            name = name.substr(1, name.size() - 2);
-        if (name.empty() || name.size() > 1020 || name.back() == '.' || name.back() == ' ' ||
-            std::ranges::any_of(name, [](unsigned char ch) {
-                return ch < ' ' || ch == 0x7f || std::string_view("/\\:<>\"|?*").find(ch) != std::string_view::npos;
-            }))
+        const auto candidate = downloadfilename::Candidate(disposition);
+        if (!candidate)
             return std::nullopt;
 
         wchar_t wideName[255];
-        const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(),
-                                                static_cast<int>(name.size()), wideName, 255);
+        const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, candidate->data(),
+                                                static_cast<int>(candidate->size()), wideName, 255);
         if (length <= 0) return std::nullopt;
         const std::wstring_view filename(wideName, length);
         if (std::ranges::any_of(filename, [](wchar_t ch) { return ch >= 0x80 && ch <= 0x9f; }))
@@ -99,44 +90,6 @@ namespace
             std::wstring_view(L"0123456789\u00B9\u00B2\u00B3").find(stem.back()) != std::wstring_view::npos)
             return std::nullopt;
         return fs::path(filename);
-    }
-
-    std::optional<fs::path> AttachmentName(std::string_view disposition)
-    {
-        // Parse each semicolon-delimited parameter, without splitting quoted names.
-        std::optional<std::string_view> filename;
-        bool quoted = false, escaped = false, isParameter = false;
-        size_t start = 0;
-        for (size_t i = 0; i <= disposition.size(); ++i)
-        {
-            const char ch = i == disposition.size() ? ';' : disposition[i];
-            if (escaped)
-                escaped = false;
-            else if (quoted && ch == '\\')
-                escaped = true;
-            else if (ch == '"')
-                quoted = !quoted;
-            else if (!quoted && ch == ';')
-            {
-                const auto param = Trim(disposition.substr(start, i - start));
-                if (isParameter)
-                {
-                    if (const auto eq = param.find('='); eq != std::string_view::npos)
-                    {
-                        auto key = std::string(Trim(param.substr(0, eq)));
-                        std::ranges::transform(key, key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                        if (key == "filename")
-                        {
-                            if (filename) return std::nullopt;
-                            filename = Trim(param.substr(eq + 1));
-                        }
-                    }
-                }
-                isParameter = true;
-                start = i + 1;
-            }
-        }
-        return !quoted && !escaped && filename ? SanitizeAttachmentName(*filename) : std::nullopt;
     }
 
     bool IsWithin(const fs::path& path, const fs::path& root)
@@ -463,11 +416,11 @@ std::expected<int, std::string> models::InstanceConfig::DownloadRelease(curl_pro
                 published = true;
                 const auto displayPath = release.localTempFilePath.u8string();
                 spdlog::debug("tempFile = {}", std::string(displayPath.begin(), displayPath.end()));
-                return httplib::OK_200;
+                return web::HttpStatus::Ok;
             }
 
             const long status = transfer->httpCode;
-            if (status == httplib::NotFound_404)
+            if (status == web::HttpStatus::NotFound)
             {
                 failure = "HTTP 404: Not Found";
                 break;
@@ -475,7 +428,7 @@ std::expected<int, std::string> models::InstanceConfig::DownloadRelease(curl_pro
             if (transfer->transferCode == CURLE_UNSUPPORTED_PROTOCOL)
                 failure = curl_easy_strerror(transfer->transferCode);
             else if (status != 0 && status != 200 && status != 206)
-                failure = std::format("HTTP {}: {}", status, httplib::status_message(static_cast<int>(status)));
+                failure = std::format("HTTP {}: {}", status, web::HttpStatus::ReasonPhrase(status));
             else if (invalidResponse || transfer->transferCode == CURLE_OK)
                 failure = "Download returned an invalid or incomplete response";
             else
@@ -581,10 +534,10 @@ std::expected<void, models::UpdaterFailure> models::InstanceConfig::RequestUpdat
                 continue;
             }
 
-            if (result->httpCode != httplib::OK_200)
+            if (result->httpCode != web::HttpStatus::Ok)
             {
-                failure = std::format("HTTP {} {}", result->httpCode, httplib::status_message(static_cast<int>(result->httpCode)));
-                if (result->httpCode == httplib::NotFound_404) break;
+                failure = std::format("HTTP {} {}", result->httpCode, web::HttpStatus::ReasonPhrase(result->httpCode));
+                if (result->httpCode == web::HttpStatus::NotFound) break;
                 if (retries > 1) WaitBetweenAttempts();
                 continue;
             }
@@ -601,7 +554,7 @@ std::expected<void, models::UpdaterFailure> models::InstanceConfig::RequestUpdat
                 sigOpts.timeoutSecs = MAX_TIMEOUT_SECS;
                 sigOpts.maxBodyBytes = 16 * 1024;
                 const auto signature = web::HttpGet(*sidecar, sigOpts);
-                if (!signature || signature->httpCode != httplib::OK_200 || signature->body.empty())
+                if (!signature || signature->httpCode != web::HttpStatus::Ok || signature->body.empty())
                 {
                     failure = "Manifest signature (.minisig) could not be fetched. Update blocked because NV_MANIFEST_PUBLIC_KEY is configured.";
                     missingSignature = UpdaterFailure{NV_E_MANIFEST_SIGNATURE_INVALID, failure};
@@ -623,8 +576,8 @@ std::expected<void, models::UpdaterFailure> models::InstanceConfig::RequestUpdat
                     return util::CompareVersions(lhs.GetSemVersion(), rhs.GetSemVersion()) > 0;
                 });
 
-                const bool allowSignaturePolicyOverride =
-                    manifestSignatureVerified && !strictVerification && authority != Authority::Local;
+                const bool allowSignaturePolicyOverride = updatetrust::AllowsRemoteOverrides(
+                    manifestSignatureVerified, strictVerification, authority == Authority::Local);
                 for (auto& release : response.releases)
                 {
                     if (!web::IsAllowedDownloadUrl(release.downloadUrl, true))

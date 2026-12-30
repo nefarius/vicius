@@ -1,61 +1,55 @@
-cmake_minimum_required(VERSION 3.29...3.31 FATAL_ERROR)
+cmake_minimum_required(VERSION 3.25...3.31)
 
-# Suppress incorrect unused variable warning
-if (CMAKE_TOOLCHAIN_FILE)
-  message(STATUS "CMAKE_TOOLCHAIN_FILE: ${CMAKE_TOOLCHAIN_FILE}")
-endif ()
+option(VICIUS_TESTS_ONLY "Build only the portable C++ unit tests" OFF)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_compile_definitions(
-  "UNICODE"
-  "_UNICODE"
-)
-set(
-  CMAKE_MSVC_RUNTIME_LIBRARY
-  "MultiThreaded$<$<CONFIG:Debug>:Debug>"
-)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # We need C for md4c
 project(Vicius VERSION 1.0.0 LANGUAGES C CXX)
 
-if(MSVC)
-  add_compile_options(
-    # Standard C++ exception behavior
-    "/EHsc"
-    # Include content and marker in error messages
-    "/diagnostics:caret"
-    # Source is UTF-8
-    "/utf-8"
-  )
-  # MSBuild defaults to these, but CMake doesn't, at least in `RelWithDebInfo` builds
-  # These all make the binary *much* smaller
-  add_link_options(
-    # Incremental linking speeds up rebuilds, which we don't care about for release
-    "$<$<NOT:$<CONFIG:Debug>>:/INCREMENTAL:NO>"
-    # COMDAT folding; drops off another 1MB
-    "$<$<NOT:$<CONFIG:Debug>>:/OPT:ICF>"
-    # Remove unused functions and data, in particular, WinRT types
-    "$<$<NOT:$<CONFIG:Debug>>:/OPT:REF>"
-  )
-  # Statically link the *C++* runtime, but dynamically link the UCRT
-  # This gets us most of the benefit of statically linking, but without most of the size costs
-  #
-  # This requires Windows 10 - or, if you're running Windows 7, requires up-to-date
-  # Windows updates, so maybe you don't want this
-  #
-  # Saves ~ 500kb
-  option(ENABLE_HYBRID_CRT "Dynamically link the UCRT (raises OS update requirements)" ON)
-  if (ENABLE_HYBRID_CRT)
-    add_link_options(
-      "/DEFAULTLIB:ucrt$<$<CONFIG:Debug>:d>.lib"
-      "/NODEFAULTLIB:libucrt$<$<CONFIG:Debug>:d>.lib"
+if(NOT VICIUS_TESTS_ONLY)
+  if(NOT WIN32 OR NOT MSVC)
+    message(FATAL_ERROR "The updater needs a Windows SDK and an MSVC-compatible toolchain. Use -DVICIUS_TESTS_ONLY=ON for portable tests.")
+  endif()
+
+  enable_language(RC)
+
+  set(VICIUS_CUSTOM_INCLUDES "" CACHE STRING "Additional include directories for ViciusPostCustomizeMe.h")
+  option(VICIUS_SELF_UPDATER_ALLOW_LOOPBACK_HTTP "Enable loopback HTTP for self-updater E2E builds" OFF)
+  option(ENABLE_HYBRID_CRT "Link the UCRT dynamically instead of matching the static MSBuild CRT" OFF)
+
+  function(vicius_configure_windows_target target)
+    target_compile_definitions(${target} PRIVATE UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+    target_compile_options(${target} PRIVATE
+      "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>"
+      "$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8;/sdl;/guard:cf>"
     )
-  endif ()
+    target_link_options(${target} PRIVATE
+      /guard:cf
+      /DEPENDENTLOADFLAG:0x800
+      "$<$<NOT:$<CONFIG:Debug>>:/INCREMENTAL:NO;/OPT:ICF;/OPT:REF>"
+    )
+    # Test the target compiler architecture, not the host or pointer size (ARM64 is also 64-bit).
+    if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+      target_link_options(${target} PRIVATE /CETCOMPAT)
+    endif()
+    if(ENABLE_HYBRID_CRT)
+      target_link_options(${target} PRIVATE
+        "/DEFAULTLIB:ucrt$<$<CONFIG:Debug>:d>.lib"
+        "/NODEFAULTLIB:libucrt$<$<CONFIG:Debug>:d>.lib"
+      )
+    endif()
+  endfunction()
+
+  add_subdirectory(dll)
+  add_subdirectory(src)
 endif()
 
-add_subdirectory(dll)
-add_subdirectory(src)
-add_subdirectory(tests/cpp)
+include(CTest)
+if(BUILD_TESTING)
+  add_subdirectory(tests/cpp)
+endif()

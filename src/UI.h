@@ -1,11 +1,21 @@
 #pragma once
 
+#include <chrono>
+#include <optional>
+
 namespace models { class InstanceConfig; }
 
 namespace markdown
 {
     // config must outlive the renderer's asynchronous requests (see Shutdown).
     void RenderChangelog(const std::string& markdown, const models::InstanceConfig& config);
+
+    // Call once per frame before rendering; collect image tasks even if the
+    // wizard has navigated away from the summary.
+    void UpdateImages();
+
+    // Only the active summary's deferred retries and pending tasks need a timer.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> ImageRedrawDelay();
 
     /**
      * \brief Stops accepting new changelog image downloads, cancels transfers, and waits
