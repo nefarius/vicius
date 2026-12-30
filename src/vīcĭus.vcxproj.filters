@@ -116,6 +116,9 @@
     <ClInclude Include="SingleInstance.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="RegistrationScope.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="CustomizeMe.h">
       <Filter>Header Files</Filter>
     </ClInclude>

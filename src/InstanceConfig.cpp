@@ -1147,23 +1147,49 @@ std::expected<bool, std::string> models::InstanceConfig::IsInstalledVersionOutda
     return std::unexpected("Unsupported detection method");
 }
 
-std::expected<void, std::string> models::InstanceConfig::RegisterAutostart(const std::string& launchArgs) const
+namespace
 {
-    winreg::RegKey key;
-    const auto subKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    struct AutostartHive
+    {
+        HKEY hive;
+        const wchar_t* subKey;
+        REGSAM access;
+    };
 
-    if (const winreg::RegResult result = key.TryOpen(HKEY_CURRENT_USER, subKey); !result)
+    AutostartHive AutostartTarget(const registration::RegistrationScope scope)
+    {
+        if (scope == registration::RegistrationScope::Machine)
+        {
+            return {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+                    KEY_SET_VALUE | KEY_WOW64_64KEY};
+        }
+        return {HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", KEY_SET_VALUE};
+    }
+
+    bool IsMissingRegistryKey(const winreg::RegResult& result)
+    {
+        return result.Code() == ERROR_FILE_NOT_FOUND || result.Code() == ERROR_PATH_NOT_FOUND;
+    }
+}
+
+std::expected<void, std::string> models::InstanceConfig::RegisterAutostart(
+    const registration::RegistrationScope scope, const std::optional<std::string>& launchArgs) const
+{
+    const auto target = AutostartTarget(scope);
+    const std::string args = launchArgs.value_or(std::string(registration::DefaultAutostartLaunchArgs(scope)));
+
+    winreg::RegKey key;
+    if (const winreg::RegResult result = key.TryOpen(target.hive, target.subKey, target.access); !result)
     {
         spdlog::error("Failed to open {} (code: {}, message: {})",
-                      ConvertWideToANSI(subKey), result.Code(), ConvertWideToANSI(result.ErrorMessage()));
+                      ConvertWideToANSI(target.subKey), result.Code(), ConvertWideToANSI(result.ErrorMessage()));
         return std::unexpected("Failed to open registry key");
     }
 
-    std::stringstream ss;
-    ss << "\"" << appPath.string() << "\" " << launchArgs;
-    spdlog::debug("String value: {}", ss.str());
+    const auto commandLine = registration::BuildAutostartCommandLine(appPath.native(), args);
+    spdlog::debug("String value: {}", ConvertWideToANSI(commandLine));
 
-    if (const auto writeResult = key.TrySetStringValue(ConvertAnsiToWide(appFilename), ConvertAnsiToWide(ss.str())); !writeResult)
+    if (const auto writeResult = key.TrySetStringValue(ConvertAnsiToWide(appFilename), commandLine); !writeResult)
     {
         spdlog::error("Failed to write autostart value (code: {}, message: {})",
                       writeResult.Code(), ConvertWideToANSI(writeResult.ErrorMessage()));
@@ -1173,19 +1199,28 @@ std::expected<void, std::string> models::InstanceConfig::RegisterAutostart(const
     return {};
 }
 
-std::expected<void, std::string> models::InstanceConfig::RemoveAutostart() const
+std::expected<void, std::string> models::InstanceConfig::RemoveAutostart(
+    const registration::RegistrationScope scope) const
 {
-    winreg::RegKey key;
-    const auto subKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const auto target = AutostartTarget(scope);
 
-    if (const winreg::RegResult result = key.TryOpen(HKEY_CURRENT_USER, subKey); !result)
+    winreg::RegKey key;
+    if (const winreg::RegResult result = key.TryOpen(target.hive, target.subKey, target.access); !result)
     {
-        spdlog::error("Failed to open {}", ConvertWideToANSI(subKey));
+        if (IsMissingRegistryKey(result))
+        {
+            return {};
+        }
+        spdlog::error("Failed to open {}", ConvertWideToANSI(target.subKey));
         return std::unexpected("Failed to open registry key");
     }
 
     if (const auto result = key.TryDeleteValue(ConvertAnsiToWide(appFilename)); !result)
     {
+        if (result.Code() == ERROR_FILE_NOT_FOUND)
+        {
+            return {};
+        }
         spdlog::error("Failed to delete autostart value");
         return std::unexpected("Failed to delete autostart value");
     }

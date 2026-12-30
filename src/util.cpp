@@ -506,6 +506,25 @@ namespace winapi
         }
     }
 
+    std::expected<bool, std::string> IsProcessElevated()
+    {
+        SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+        PSID adminSid = nullptr;
+        if (!AllocateAndInitializeSid(&ntAuthority, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                      DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminSid))
+        {
+            return std::unexpected(std::format("AllocateAndInitializeSid failed: {}", GetLastErrorStdStr()));
+        }
+        const auto freeSid = sg::make_scope_guard([adminSid]() noexcept { FreeSid(adminSid); });
+
+        BOOL isMember = FALSE;
+        if (!CheckTokenMembership(nullptr, adminSid, &isMember))
+        {
+            return std::unexpected(std::format("CheckTokenMembership failed: {}", GetLastErrorStdStr()));
+        }
+        return isMember != FALSE;
+    }
+
     namespace
     {
         struct AccentColorCache

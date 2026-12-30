@@ -5,6 +5,7 @@
 #include "InstanceConfig.hpp"
 #include "DownloadAndInstall.hpp"
 #include "SingleInstance.h"
+#include "RegistrationScope.h"
 
 #include <curlpp/cURLpp.hpp>
 #include <imgui_internal.h>
@@ -267,6 +268,33 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
 #pragma endregion
 
+    const auto registrationScope = registration::ResolveScope(cmdl[ {NV_CLI_MACHINE_WIDE} ]);
+    const auto requireMachineWideElevation = [&]() -> std::optional<int>
+    {
+        if (registrationScope != registration::RegistrationScope::Machine)
+        {
+            return std::nullopt;
+        }
+
+        const auto elevated = winapi::IsProcessElevated();
+        if (!elevated)
+        {
+            spdlog::critical("Failed to query process elevation: {}", elevated.error());
+            cfg.TryDisplayErrorDialog("Machine-wide registration requires elevation", elevated.error());
+            return NV_E_ELEVATION_REQUIRED;
+        }
+        if (!*elevated)
+        {
+            constexpr auto message =
+                "Machine-wide registration requires an elevated Administrator or SYSTEM process. "
+                "Re-run --install or --uninstall with --machine-wide from an elevated prompt or installer.";
+            spdlog::critical("{}", message);
+            cfg.TryDisplayErrorDialog("Machine-wide registration requires elevation", message);
+            return NV_E_ELEVATION_REQUIRED;
+        }
+        return std::nullopt;
+    };
+
 #pragma region Install command
 
     // actions to perform when install is instructed
@@ -274,9 +302,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     if (!cmdl[ {NV_CLI_TEMPORARY} ] && cmdl[ {NV_CLI_INSTALL} ])
     {
 #endif
+        if (const auto elevationError = requireMachineWideElevation())
+        {
+            return *elevationError;
+        }
+
         if (!cmdl[ {NV_CLI_NO_AUTOSTART} ])
         {
-            if (const auto autoRet = cfg.RegisterAutostart(); !autoRet)
+            if (const auto autoRet = cfg.RegisterAutostart(registrationScope); !autoRet)
             {
                 // TODO: better fallback action?
 
@@ -288,7 +321,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
         if (!cmdl[ {NV_CLI_NO_SCHEDULED_TASK} ])
         {
-            if (const auto taskRet = cfg.CreateScheduledTask(); !taskRet)
+            if (const auto taskRet = cfg.CreateScheduledTask(NV_CLI_BACKGROUND, registrationScope); !taskRet)
             {
                 // TODO: better fallback action?
 
@@ -319,7 +352,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 #pragma region Autostart tasks
 
     // actions to perform when running in autostart
-    if (!cmdl[ {NV_CLI_TEMPORARY} ] && cmdl[ {NV_CLI_AUTOSTART} ])
+    if (registration::ShouldRecreateTaskOnAutostart(
+            cmdl[ {NV_CLI_TEMPORARY} ], cmdl[ {NV_CLI_AUTOSTART} ], cmdl[ {NV_CLI_NO_SCHEDULED_TASK} ]))
     {
         if (const auto ret = cfg.CreateScheduledTask(); !ret)
         {
@@ -337,7 +371,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     // uninstall tasks
     if (!cmdl[ {NV_CLI_TEMPORARY} ] && cmdl[ {NV_CLI_UNINSTALL} ])
     {
-        if (const auto autoRet = cfg.RemoveAutostart(); !autoRet)
+        if (const auto elevationError = requireMachineWideElevation())
+        {
+            return *elevationError;
+        }
+
+        if (const auto autoRet = cfg.RemoveAutostart(registrationScope); !autoRet)
         {
             // TODO: better fallback action?
 

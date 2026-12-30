@@ -20,6 +20,8 @@
 #define NV_CLI_PARAM_SERVER_URL                      "--server-url"
 #define NV_CLI_NO_SCHEDULED_TASK                     "--no-scheduled-task"
 #define NV_CLI_NO_AUTOSTART                          "--no-autostart"
+/** Register or unregister autostart and the scheduled task for every interactive user. */
+#define NV_CLI_MACHINE_WIDE                          "--machine-wide"
 #define NV_CLI_PARAM_CHANNEL                         "--channel"
 #define NV_CLI_PARAM_ADD_HEADER                      "--add-header"
 #define NV_CLI_PARAM_OVERRIDE_OK                     "--override-success-code"
@@ -70,6 +72,8 @@
 #define NV_E_SHOW_OPTIONS_FAILED                     122
 /** Temporary-copy launch, parent authentication, or readiness handshake failed. */
 #define NV_E_TEMPORARY_HANDOFF                       123
+/** Machine-wide --install / --uninstall was requested without an elevated Administrator or SYSTEM token. */
+#define NV_E_ELEVATION_REQUIRED                      124
 
 //
 // Success codes

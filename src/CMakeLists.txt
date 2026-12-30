@@ -54,6 +54,7 @@ add_executable(
   InstanceConfig.Web.cpp
   InstanceConfig.cpp
   NAuthenticode.cpp NAuthenticode.h
+  RegistrationScope.h
   SingleInstance.cpp SingleInstance.h
   UpdateRelease.cpp
   imgui_md.cpp imgui_md.h

@@ -15,8 +15,21 @@ These snippets are intended for the corresponding Vicius pages in `nefarius/docs
 | `118` (`NV_E_MANIFEST_SIGNATURE_INVALID`) | A manifest signature required by local policy was missing or invalid. |
 | `119` (`NV_E_MANIFEST_DOWNGRADE`) | The manifest was rejected by the persisted rollback policy. |
 | `123` (`NV_E_TEMPORARY_HANDOFF`) | The temporary updater could not authenticate or complete the handoff. |
+| `124` (`NV_E_ELEVATION_REQUIRED`) | `--install --machine-wide` or `--uninstall --machine-wide` was requested from a process that is not an elevated Administrator or `SYSTEM`. Re-run from an elevated prompt or installer. |
 
 `201` (`NV_S_SELF_UPDATER`) reports that the updater handed off to the self-update process, not that replacement has already succeeded.
+
+## Command-Line-Arguments.md
+
+#### `--machine-wide`
+
+Can be used with [`--install`](#-install) or [`--uninstall`](#-uninstall) to register or remove autostart and the daily Scheduled Task for every interactive user on the machine, instead of only the current user.
+
+- `--install --machine-wide` writes `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run` (64-bit view) with `"<updater>" --autostart --no-scheduled-task`, and creates one Scheduled Task that runs as `BUILTIN\Users` (`S-1-5-32-545`) in each interactive session.
+- `--uninstall --machine-wide` removes that machine-wide Run value and Scheduled Task. A missing value or task is not an error.
+- The process must already be elevated (Administrator or `SYSTEM`). Unelevated callers exit with `124` (`NV_E_ELEVATION_REQUIRED`) and do not change registration.
+- `--no-autostart` and `--no-scheduled-task` still skip the corresponding machine-wide step.
+- Without `--machine-wide`, `--install` / `--uninstall` keep the existing per-user `HKCU` Run key and current-user Scheduled Task.
 
 ## Signature-Verification.md
 

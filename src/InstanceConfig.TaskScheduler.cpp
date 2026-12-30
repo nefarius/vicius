@@ -2,6 +2,7 @@
 #include "Common.h"
 #include "InstanceConfig.hpp"
 #include "Raii.h"
+#include "RegistrationScope.h"
 
 #include <winrt/base.h>
 
@@ -24,7 +25,8 @@ namespace
     }
 }
 
-std::expected<void, std::string> models::InstanceConfig::CreateScheduledTask(const std::string& launchArgs) const
+std::expected<void, std::string> models::InstanceConfig::CreateScheduledTask(
+    const std::string& launchArgs, const registration::RegistrationScope scope) const
 try
 {
     const winapi::ScopedComInit apartment(COINIT_APARTMENTTHREADED);
@@ -91,9 +93,22 @@ try
     winrt::com_ptr<IPrincipal> principal;
     if (const auto hr = task->get_Principal(principal.put()); FAILED(hr))
         return TaskError("Get task principal", hr);
-    if (const auto hr = principal->put_Id(_bstr_t(L"Author")); FAILED(hr))
-        return TaskError("Set task principal ID", hr);
-    if (const auto hr = principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN); FAILED(hr))
+
+    const bool machineWide = scope == registration::RegistrationScope::Machine;
+    const TASK_LOGON_TYPE logonType = machineWide ? TASK_LOGON_GROUP : TASK_LOGON_INTERACTIVE_TOKEN;
+    if (machineWide)
+    {
+        if (const auto hr = principal->put_Id(_bstr_t(L"Users")); FAILED(hr))
+            return TaskError("Set task principal ID", hr);
+        if (const auto hr = principal->put_GroupId(_bstr_t(registration::kBuiltinUsersGroupSid)); FAILED(hr))
+            return TaskError("Set task principal group", hr);
+    }
+    else
+    {
+        if (const auto hr = principal->put_Id(_bstr_t(L"Author")); FAILED(hr))
+            return TaskError("Set task principal ID", hr);
+    }
+    if (const auto hr = principal->put_LogonType(logonType); FAILED(hr))
         return TaskError("Set task logon type", hr);
     if (const auto hr = principal->put_RunLevel(TASK_RUNLEVEL_LUA); FAILED(hr))
         return TaskError("Set least-privilege task run level", hr);
@@ -103,10 +118,15 @@ try
         return TaskError("Get task settings", hr);
     if (const auto hr = settings->put_StartWhenAvailable(VARIANT_TRUE); FAILED(hr))
         return TaskError("Set start when available", hr);
+    if (machineWide)
+    {
+        if (const auto hr = settings->put_MultipleInstances(TASK_INSTANCES_PARALLEL); FAILED(hr))
+            return TaskError("Set parallel task instances", hr);
+    }
 
     winrt::com_ptr<IRegisteredTask> registered;
     if (const auto hr = root->RegisterTaskDefinition(name, task.get(), TASK_CREATE_OR_UPDATE,
-            {}, {}, TASK_LOGON_INTERACTIVE_TOKEN, _variant_t(L""), registered.put()); FAILED(hr))
+            {}, {}, logonType, _variant_t(L""), registered.put()); FAILED(hr))
         return TaskError("Register task definition", hr);
     return {};
 }
