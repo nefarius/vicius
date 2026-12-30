@@ -1,9 +1,5 @@
 # Assembly Nefarius.Vicius.Abstractions
 
-## Namespace Nefarius.Vicius.Abstractions.Converters
-
-- [DateTimeOffsetConverter](./nefarius.vicius.abstractions.converters.datetimeoffsetconverter.md)
-
 ## Namespace Nefarius.Vicius.Abstractions.Models
 
 - [Authority](./nefarius.vicius.abstractions.models.authority.md)
