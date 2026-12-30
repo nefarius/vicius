@@ -379,7 +379,7 @@ try {
 
     # The server delays the artifact response by 8s (E2ELifecycleEndpoint.cs).
     # The changelog image fetch now requires HTTPS, so only the release download
-    # reaches this HTTP fixture. The server request log proves it is in flight.
+    # reaches this HTTP fixture. The endpoint logs when it starts the delay.
     # Closing then must exit well under the remaining delay via cooperative abort.
     # Expected exit: ERROR_SUCCESS (0) — WM_CLOSE -> WM_DESTROY -> PostQuitMessage(0)
     # leaves main.cpp's status at its ERROR_SUCCESS default when no wizard status
@@ -392,7 +392,7 @@ try {
             Content = '{"instance":{"serverUrlTemplate":"http://localhost:5200/api/e2e/Lifecycle/updates.json"}}'
         } `
         -ExpectedExitCodes @(0) `
-        -ReadyRequestPattern 'Request starting \S+ GET \S+/api/e2e/artifacts/payload\.zip\?delayMs=8000(?:\s|$)' `
+        -ReadyRequestPattern 'E2E delayed payload download started' `
         -BoundedExitTimeoutMs 7000))
 
     # setup.exe sleeps for E2E_EXIT_DELAY_MS (inherited) before exiting. Poll until

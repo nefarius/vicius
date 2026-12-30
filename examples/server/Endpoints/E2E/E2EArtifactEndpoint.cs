@@ -57,7 +57,11 @@ internal sealed class E2EArtifactEndpoint(ILogger<E2EArtifactEndpoint> logger) :
         // are written keeps the updater's download task genuinely in flight, giving the
         // harness a wide, deterministic window to close the app mid-download.
         if (req.DelayMs > 0)
+        {
+            if (req.Name == "payload.zip")
+                logger.LogInformation("E2E delayed payload download started");
             await Task.Delay(req.DelayMs, ct);
+        }
 
         await using FileStream fs = File.OpenRead(filePath);
         await fs.CopyToAsync(HttpContext.Response.Body, ct);
