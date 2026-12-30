@@ -151,7 +151,9 @@ static ui::Theme g_theme = ui::Theme::Dark;
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine, int iCmdShow)
 {
-    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const BOOL safeDllSearch = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (const auto bootstrap = models::InstanceConfig::TryRunSelfUpdaterBootstrap(safeDllSearch ? hInstance : nullptr))
+        return *bootstrap;
     UNREFERENCED_PARAMETER(hPrevInstance);
     UNREFERENCED_PARAMETER(szCmdLine);
 

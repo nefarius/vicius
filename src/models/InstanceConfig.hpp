@@ -439,6 +439,9 @@ namespace models
          */
         [[nodiscard]] std::expected<void, std::string> RunSelfUpdater() const;
 
+        // Recognize the private elevated entry point before normal configuration or UI initialization.
+        [[nodiscard]] static std::optional<int> TryRunSelfUpdaterBootstrap(HINSTANCE instance);
+
         /**
          * \brief Attempts to bing up the up-to-date dialog.
          * \param force True to force despite silent flags being present.

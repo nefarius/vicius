@@ -262,6 +262,17 @@ The self-updater DLL (`dll/dll.cpp`) now:
 4. Only on success: atomically swaps the temp file into the final path.
 5. On any failure: restores the original binary from the hidden backup.
 
+When Vicius can write to its installation, it checks that the installed DLL
+stream matches the embedded helper and keeps it protected against writes or
+deletion through the launch. If elevation is required, Vicius asks UAC to
+launch the installed updater itself. The elevated updater then stages its
+embedded helper in an administrator-protected directory.
+
+Elevated self-update requires an administrator-protected installation on the
+Windows system drive, with no reparse points along the installation path.
+Installations that need elevation but do not meet these requirements must be
+updated through their normal installer.
+
 To supply a checksum for the self-updater binary, add `latestChecksum` to the
 `instance` block:
 

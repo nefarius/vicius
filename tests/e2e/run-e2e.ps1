@@ -233,7 +233,7 @@ function Assert-SelfUpdatePreserved {
     param([string] $ExePath, [string] $OriginalHash, [string] $OriginalStreamHash)
 
     $serverLog = Join-Path $LogDir 'server.stdout.txt'
-    $artifactResponse = 'Request finished \S+ GET \S+/api/e2e/artifacts/updater_selfupdate\.exe - 200\b'
+    $artifactResponse = 'E2E self-update fixture delivered'
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     do {
         # Match only rundll32 for this invocation, not other self-updates on the machine.
@@ -260,7 +260,8 @@ function Assert-SelfUpdatePreserved {
     foreach ($hostProcess in $hosts) {
         Stop-Process -Id $hostProcess.ProcessId -Force -ErrorAction SilentlyContinue
     }
-    throw 'Self-update did not both fetch the unsigned fixture (HTTP 200) and finish within 45 seconds.'
+    $delivered = Select-String -LiteralPath $serverLog -Pattern $artifactResponse -Quiet
+    throw "Self-update did not fetch the unsigned fixture and finish within 45 seconds (fixture delivered: $delivered; active workers: $($hosts.Count))."
 }
 
 function Get-SelfUpdaterStreamHash([string] $ExePath) {
@@ -677,7 +678,13 @@ public static class TempCopyInheritedLaunch {
         $parentCode = $parentProc.ExitCode
         $childCode = $childProc.ExitCode
         $logFailures = @()
-        $expectedChildImage = Join-Path ([WildcardPattern]::Escape($tempRoot)) "Vicius-updater-*\$exeName"
+        # Windows can provide TEMP as an 8.3 alias while CIM reports the long image path.
+        $longTempRoot = [System.Text.StringBuilder]::new(32768)
+        $longLen = [ViciusNativePath]::GetLongPathName($tempRoot, $longTempRoot, [uint32]$longTempRoot.Capacity)
+        if ($longLen -eq 0 -or $longLen -ge $longTempRoot.Capacity) {
+            throw "Could not resolve the scenario temp directory: '$tempRoot'."
+        }
+        $expectedChildImage = Join-Path ([WildcardPattern]::Escape($longTempRoot.ToString())) "Vicius-updater-*\$exeName"
         if ($childImage -notlike $expectedChildImage) {
             $logFailures += "Temporary copy was not launched from a private scenario directory: '$childImage'"
         }

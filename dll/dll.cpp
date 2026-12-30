@@ -3,6 +3,7 @@
 #include "../src/Raii.h"
 
 #include <bcrypt.h>
+#include <sddl.h>
 #include <wincrypt.h>
 #include <wintrust.h>
 #include <softpub.h>
@@ -15,6 +16,7 @@
 #include <string_view>
 
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "wintrust.lib")
 
@@ -238,7 +240,10 @@ namespace
 
     struct Options
     {
-        DWORD pid = 0;
+        HANDLE parent = nullptr;
+        HANDLE ready = nullptr;
+        HANDLE proceed = nullptr;
+        HANDLE adsGuard = nullptr;
         std::filesystem::path original;
         std::vector<std::string> urls;
         std::string checksum;
@@ -255,17 +260,49 @@ namespace
 #endif
     };
 
+    std::expected<HANDLE, std::string> InheritedHandle(std::wstring_view argument, bool optional = false)
+    {
+        if (optional && argument == L"0") return nullptr;
+        const auto text = Utf8(argument);
+        UINT_PTR value = 0;
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, value);
+        if (!value || parsed.ec != std::errc{} || parsed.ptr != end)
+            return std::unexpected("Invalid self-updater inherited handle");
+        const auto handle = reinterpret_cast<HANDLE>(value);
+        DWORD flags = 0;
+        if (!GetHandleInformation(handle, &flags) || !(flags & HANDLE_FLAG_INHERIT))
+            return std::unexpected("Missing self-updater inherited handle");
+        return handle;
+    }
+
     std::expected<Options, std::string> ReadOptions()
     {
         int argc = 0;
         const UniqueArgv argv(CommandLineToArgvW(GetCommandLineW(), &argc));
         if (!argv) return std::unexpected("Failed to parse rundll32 command line");
 
+        if (argc < 7) return std::unexpected("Missing self-updater launch arguments");
         Options options;
+        options.original = argv.get()[2];
+        const auto parent = InheritedHandle(argv.get()[3]);
+        const auto ready = InheritedHandle(argv.get()[4]);
+        const auto proceed = InheritedHandle(argv.get()[5]);
+        const auto adsGuard = InheritedHandle(argv.get()[6], true);
+        if (!parent || !ready || !proceed || !adsGuard)
+            return std::unexpected("Invalid self-updater launch capabilities");
+        options.parent = *parent;
+        options.ready = *ready;
+        options.proceed = *proceed;
+        options.adsGuard = *adsGuard;
+        if (options.parent == options.ready || options.parent == options.proceed || options.ready == options.proceed ||
+            options.adsGuard == options.parent || options.adsGuard == options.ready || options.adsGuard == options.proceed)
+            return std::unexpected("Duplicate self-updater launch capabilities");
         std::string primaryUrl;
-        // argv[1] is the quoted DLL path and entry point. Consume option values even
-        // if they start with '-', so manifest data cannot be interpreted as switches.
-        for (int i = 2; i < argc; ++i)
+        // argv[1] is the DLL path and entry point. The target and capabilities
+        // above cannot be overridden by manifest data. Consume option values
+        // even if they start with '-'.
+        for (int i = 7; i < argc; ++i)
         {
             const std::wstring_view arg = argv.get()[i];
             if (arg == L"--silent") options.silent = true;
@@ -276,47 +313,28 @@ namespace
             else
             {
                 if (++i >= argc) return std::unexpected("Missing self-updater option value");
-                const std::wstring_view wideValue = argv.get()[i];
-                if (arg == L"--path") options.original = std::filesystem::path(wideValue);
-                else
-                {
-                    auto value = Utf8(wideValue);
-                    if (value.empty()) return std::unexpected("Empty or invalid self-updater option value");
-                    if (arg == L"--url") primaryUrl = std::move(value);
-                    else if (arg == L"--mirror-url") options.urls.emplace_back(std::move(value));
-                    else if (arg == L"--checksum") options.checksum = std::move(value);
-                    else if (arg == L"--checksum-alg") options.checksumAlg = std::move(value);
-                    else if (arg == L"--proxy") options.proxy = std::move(value);
-                    else if (arg == L"--doh-url") options.dohUrl = std::move(value);
-                    else if (arg == L"--log-level") options.logLevel = std::move(value);
-                    else if (arg == L"--pid")
-                    {
-                        const auto end = value.data() + value.size();
-                        const auto result = std::from_chars(value.data(), end, options.pid);
-                        if (result.ec != std::errc{} || result.ptr != end)
-                            return std::unexpected("Invalid self-updater parent PID");
-                    }
-                    else return std::unexpected("Unknown self-updater option");
-                }
+                auto value = Utf8(argv.get()[i]);
+                if (value.empty()) return std::unexpected("Empty or invalid self-updater option value");
+                if (arg == L"--url") primaryUrl = std::move(value);
+                else if (arg == L"--mirror-url") options.urls.emplace_back(std::move(value));
+                else if (arg == L"--checksum") options.checksum = std::move(value);
+                else if (arg == L"--checksum-alg") options.checksumAlg = std::move(value);
+                else if (arg == L"--proxy") options.proxy = std::move(value);
+                else if (arg == L"--doh-url") options.dohUrl = std::move(value);
+                else if (arg == L"--log-level") options.logLevel = std::move(value);
+                else return std::unexpected("Unknown self-updater option");
             }
         }
-        if (options.pid == 0 || primaryUrl.empty() || !options.original.is_absolute()
+        if (primaryUrl.empty() || !options.original.is_absolute()
             || !options.original.has_filename())
-            return std::unexpected("Missing or invalid self-updater PID, URL, or absolute path");
+            return std::unexpected("Missing or invalid self-updater URL or absolute path");
         options.urls.insert(options.urls.begin(), std::move(primaryUrl));
         return options;
     }
 
-    std::expected<void, std::string> WaitForParent(DWORD pid)
+    std::expected<void, std::string> WaitForParent(HANDLE parent)
     {
-        const UniqueHandle process(OpenProcess(SYNCHRONIZE, FALSE, pid));
-        if (!process)
-        {
-            const DWORD error = GetLastError();
-            if (error == ERROR_INVALID_PARAMETER) return {}; // the parent may already have exited
-            return std::unexpected(Win32Error("Opening the self-updater parent process", error));
-        }
-        const DWORD wait = WaitForSingleObject(process.get(), 30000);
+        const DWORD wait = WaitForSingleObject(parent, 30000);
         if (wait == WAIT_OBJECT_0) return {};
         if (wait == WAIT_TIMEOUT) return std::unexpected("Timed out waiting for the self-updater parent process");
         return std::unexpected(Win32Error("Waiting for the self-updater parent process", GetLastError()));
@@ -559,7 +577,7 @@ namespace
         else if (!options.checksumAlg.empty())
             return std::unexpected("Checksum algorithm was supplied without a checksum");
 
-        if (const auto wait = WaitForParent(options.pid); !wait)
+        if (const auto wait = WaitForParent(options.parent); !wait)
             return std::unexpected(wait.error());
 
         curlpp::Cleanup curl;
@@ -567,6 +585,13 @@ namespace
         Stage stage;
         if (const auto staged = CreateStage(stage, workDir); !staged)
             return std::unexpected(staged.error());
+
+        PSECURITY_DESCRIPTOR rawOwner = nullptr;
+        if (!options.adsGuard && !ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"O:BA", SDDL_REVISION_1, &rawOwner, nullptr))
+            return std::unexpected(Win32Error("Preparing the elevated updater file owner", GetLastError()));
+        const std::unique_ptr<void, Deleter<LocalFree>> elevatedOwner(rawOwner);
+        SECURITY_ATTRIBUTES elevatedSecurity{sizeof(elevatedSecurity), elevatedOwner.get(), FALSE};
 
         std::string lastError = "No download candidates";
         for (size_t i = 0; i < options.urls.size(); ++i)
@@ -580,7 +605,12 @@ namespace
             }
             bool downloaded = false;
             {
-                const UniqueHandle output(CreateFileW(stage.payload.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                // The elevated bootstrap accepts only an administrator-owned
+                // installation. Keep that owner on the replacement as well.
+                // With no explicit DACL, the file inherits the protected
+                // installation directory's access rules through the stage.
+                const UniqueHandle output(CreateFileW(stage.payload.c_str(), GENERIC_WRITE, 0,
+                                                      elevatedOwner ? &elevatedSecurity : nullptr, CREATE_NEW,
                                                       FILE_ATTRIBUTE_NORMAL, nullptr));
                 if (!output) return std::unexpected(Win32Error("Opening the staged updater for download", GetLastError()));
                 for (int attempt = 1; attempt <= 3; ++attempt)
@@ -663,6 +693,18 @@ EXTERN_C DLL_API void CALLBACK PerformUpdate(HWND hwnd, HINSTANCE hinst, LPSTR l
         auto logger = std::make_shared<spdlog::logger>("vicius-self-updater", sink);
         logger->set_level(magic_enum::enum_cast<spdlog::level::level_enum>(options->logLevel).value_or(spdlog::level::info));
         spdlog::set_default_logger(std::move(logger));
+
+        const UniqueHandle parent(options->parent), ready(options->ready), proceed(options->proceed);
+        UniqueHandle adsGuard(options->adsGuard);
+        // The module is mapped now. Drop the child's ADS share lock before
+        // the parent drops its own, so it won't prevent the later EXE swap.
+        // An elevated worker inherits a separate staging lease until exit.
+        adsGuard.reset();
+        if (!SetEvent(ready.get()) || WaitForSingleObject(proceed.get(), 10000) != WAIT_OBJECT_0)
+        {
+            spdlog::error("Self-updater launch was not authorized by its parent");
+            return;
+        }
 
         if (const auto updated = Update(*options); !updated)
         {
