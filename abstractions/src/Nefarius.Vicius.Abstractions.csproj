@@ -17,7 +17,7 @@
     </PropertyGroup>
 
     <ItemGroup>
-        <PackageReference Include="NJsonSchema.CodeGeneration" Version="11.6.1" PrivateAssets="All"/>
+        <PackageReference Include="NJsonSchema.CodeGeneration" Version="11.6.2" PrivateAssets="All"/>
         <!-- Public models carry [JsonSchemaType] and Newtonsoft attributes, so consumers need both at runtime. -->
         <PackageReference Include="NJsonSchema.Annotations" Version="11.6.2"/>
         <PackageReference Include="Newtonsoft.Json" Version="13.0.4"/>
