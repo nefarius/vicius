@@ -129,7 +129,7 @@ namespace
         const auto nowTicks = ticks(currentTime);
         const auto lastTicks = ticks(lastTime);
         constexpr uint64_t kPostponeWindowTicks = 24ULL * 60 * 60 * 10'000'000; // 100 ns units
-        return lastTicks < nowTicks && nowTicks - lastTicks < kPostponeWindowTicks;
+        return lastTicks <= nowTicks && nowTicks - lastTicks < kPostponeWindowTicks;
     }
 }
 

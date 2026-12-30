@@ -922,7 +922,7 @@ std::expected<bool, std::string> models::InstanceConfig::IsInstalledVersionOutda
             const auto cfg = merged.GetFileVersionConfig();
             const auto rendered = RenderInjaTemplate(cfg.input, cfg.data);
             if (!rendered) return std::unexpected(rendered.error());
-            const auto filePath = std::filesystem::u8path(*rendered);
+            const auto filePath = std::filesystem::path(ConvertUtf8ToWide(*rendered));
 
             if (!std::filesystem::exists(filePath))
             {
@@ -991,7 +991,7 @@ std::expected<bool, std::string> models::InstanceConfig::IsInstalledVersionOutda
             {
                 const auto rendered = RenderInjaTemplate(cfg.input, cfg.data);
                 if (!rendered) return std::unexpected(rendered.error());
-                const auto filePath = std::filesystem::u8path(*rendered);
+                const auto filePath = std::filesystem::path(ConvertUtf8ToWide(*rendered));
 
                 if (!std::filesystem::exists(filePath))
                 {
@@ -1021,7 +1021,7 @@ std::expected<bool, std::string> models::InstanceConfig::IsInstalledVersionOutda
             const auto cfg = merged.GetFileChecksumConfig();
             const auto rendered = RenderInjaTemplate(cfg.input, cfg.data);
             if (!rendered) return std::unexpected(rendered.error());
-            const auto filePath = std::filesystem::u8path(*rendered);
+            const auto filePath = std::filesystem::path(ConvertUtf8ToWide(*rendered));
 
             if (!release.detectionChecksum.has_value())
             {

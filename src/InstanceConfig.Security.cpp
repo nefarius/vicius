@@ -348,9 +348,10 @@ namespace
         const auto result = key.TryGetQwordValue(kVersionValueName);
         if (result)
             return std::optional<uint64_t>(result.GetValue());
-        if (result.Code() == ERROR_FILE_NOT_FOUND)
+        const auto error = result.GetError();
+        if (error.Code() == ERROR_FILE_NOT_FOUND)
             return std::nullopt;
-        return std::unexpected(std::format("Could not read manifest version from registry ({})", result.Code()));
+        return std::unexpected(std::format("Could not read manifest version from registry ({})", error.Code()));
     }
 }
 

@@ -531,8 +531,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             }
             if (state == QUNS_ACCEPTS_NOTIFICATIONS)
                 break;
-            if (attempt == 30 || WakeableWait(60) == WaitResult::SessionEnd)
+            if (attempt == 30)
                 return NV_E_BUSY;
+            if (WakeableWait(60) == WaitResult::SessionEnd)
+                return cfg.GetSuccessExitCode(NV_S_PRODUCT_IN_USE_TIMEOUT);
         }
     }
 
