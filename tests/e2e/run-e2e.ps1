@@ -148,9 +148,14 @@ function Remove-E2ERegistrationArtifacts {
             [Microsoft.Win32.RegistryHive]::LocalMachine,
             [Microsoft.Win32.RegistryView]::Registry64)
         try {
-            $key = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Run', $true)
+            $key = $null
+            try {
+                $key = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Run', $true)
+            } catch {
+                $key = $null
+            }
             if ($null -ne $key) {
-                try { $key.DeleteValue($Stem, $false) } finally { $key.Dispose() }
+                try { $key.DeleteValue($Stem, $false) } catch { } finally { $key.Dispose() }
             }
         } finally {
             $base.Dispose()
