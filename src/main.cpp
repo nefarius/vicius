@@ -73,7 +73,6 @@ static LRESULT CALLBACK GateWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
                 g_sessionEnding.store(true, std::memory_order_release);
             return 0;
         case WM_CLOSE:
-        case WM_QUIT:
             g_sessionEnding.store(true, std::memory_order_release);
             return 0;
         default:
@@ -81,7 +80,7 @@ static LRESULT CALLBACK GateWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
     }
 }
 
-/** Creates a message-only window used during the product-in-use wait loop. */
+/** Creates a hidden top-level window that receives session-end broadcasts. */
 static HWND CreateGateMessageWindow(HINSTANCE hInstance)
 {
     static constexpr auto kGateClassName = L"NV_GateMessageWindow";
@@ -95,7 +94,7 @@ static HWND CreateGateMessageWindow(HINSTANCE hInstance)
 
     return CreateWindowExW(0, kGateClassName, nullptr, 0,
                            0, 0, 0, 0,
-                           HWND_MESSAGE, nullptr, hInstance, nullptr);
+                           nullptr, nullptr, hInstance, nullptr);
 }
 
 /**
@@ -103,7 +102,7 @@ static HWND CreateGateMessageWindow(HINSTANCE hInstance)
  * \return WaitResult::Timeout when the interval elapsed, WaitResult::SessionEnd when a
  *         logoff/shutdown signal was received.
  */
-static WaitResult WakeableWait(HWND msgWnd, int seconds)
+static WaitResult WakeableWait(int seconds)
 {
     const DWORD deadlineMs = seconds * 1000u;
     DWORD elapsed = 0;
@@ -114,7 +113,7 @@ static WaitResult WakeableWait(HWND msgWnd, int seconds)
         const DWORD remaining = deadlineMs - elapsed;
         const DWORD result = MsgWaitForMultipleObjectsEx(0, nullptr, remaining, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 
-        if (result == WAIT_TIMEOUT)
+        if (result == WAIT_TIMEOUT || result == WAIT_FAILED)
         {
             break;
         }
@@ -123,6 +122,8 @@ static WaitResult WakeableWait(HWND msgWnd, int seconds)
         MSG msg = {};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
         {
+            if (msg.message == WM_QUIT)
+                return WaitResult::SessionEnd;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -150,6 +151,9 @@ static ui::Theme g_theme = ui::Theme::Dark;
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine, int iCmdShow)
 {
+    const BOOL safeDllSearch = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (const auto bootstrap = models::InstanceConfig::TryRunSelfUpdaterBootstrap(safeDllSearch ? hInstance : nullptr))
+        return *bootstrap;
     UNREFERENCED_PARAMETER(hPrevInstance);
     UNREFERENCED_PARAMETER(szCmdLine);
 
@@ -369,9 +373,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     {
         if (const auto r = cfg.ShowUserOptionsDialog(); !r)
         {
-            spdlog::error("Failed to show updater options: {}", r.error());
-            cfg.TryDisplayErrorDialog("Failed to show updater options", r.error());
-            return NV_E_SHOW_OPTIONS_FAILED;
+            spdlog::error("Failed to show updater options: {}", r.error().message);
+            cfg.TryDisplayErrorDialog("Failed to show updater options", r.error().message);
+            return r.error().exitCode;
         }
         return cfg.GetSuccessExitCode(NV_S_SHOW_OPTIONS);
     }
@@ -393,13 +397,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     {
         // TODO: add fallback actions
 
-        spdlog::critical("Failed to get server response");
-        cfg.TryDisplayErrorDialog("Failed to get server response", ret.error());
-        return NV_E_SERVER_RESPONSE;
+        spdlog::critical("Failed to get server response: {}", ret.error().message);
+        cfg.TryDisplayErrorDialog("Failed to get server response", ret.error().message);
+        return ret.error().exitCode;
     }
 
     // launches emergency URL in default browser, if any
-    if (cfg.HasEmergencyUrlSet())
+    if (!cfg.IsSilent() && cfg.HasEmergencyUrlSet())
     {
         cfg.LaunchEmergencySite();
     }
@@ -500,7 +504,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             const int waitSeconds = (std::min)(pollSeconds, maxSeconds - waitedSeconds);
             spdlog::debug("Product in use; re-checking in {}s ({}/{}s waited)", waitSeconds, waitedSeconds, maxSeconds);
 
-            if (WakeableWait(gateWnd, waitSeconds) == WaitResult::SessionEnd)
+            if (WakeableWait(waitSeconds) == WaitResult::SessionEnd)
             {
                 spdlog::info("Session ending (logoff/shutdown) while waiting for product; exiting gracefully");
                 return cfg.GetSuccessExitCode(NV_S_PRODUCT_IN_USE_TIMEOUT);
@@ -517,30 +521,22 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     // check if we are currently bothering the user
     if (!cmdl[ {NV_CLI_IGNORE_BUSY_STATE} ] && cfg.IsSilent())
     {
-        // query state for the next 30 minutes before giving up
-        int retries = 30;
-
-    retryBusy:
-        QUERY_USER_NOTIFICATION_STATE state = {};
-
-        if (const HRESULT hr = SHQueryUserNotificationState(&state); FAILED(hr))
+        const auto gateWnd = CreateGateMessageWindow(hInstance);
+        const auto gateGuard = sg::make_scope_guard([&] { if (gateWnd) DestroyWindow(gateWnd); });
+        for (int attempt = 1;; ++attempt)
         {
-            spdlog::warn("Querying notification state failed with HRESULT {}", hr);
-        }
-        else
-        {
-            if (state != QUNS_ACCEPTS_NOTIFICATIONS)
+            QUERY_USER_NOTIFICATION_STATE state = {};
+            if (const HRESULT hr = SHQueryUserNotificationState(&state); FAILED(hr))
             {
-                if (--retries < 1)
-                {
-                    spdlog::info("User busy or running full-screen game, exiting");
-                    return NV_E_BUSY;
-                }
-
-                // wait for roughly a minute
-                Sleep(60 * 1000);
-                goto retryBusy;
+                spdlog::warn("Querying notification state failed with HRESULT {}", hr);
+                break;
             }
+            if (state == QUNS_ACCEPTS_NOTIFICATIONS)
+                break;
+            if (attempt == 30)
+                return NV_E_BUSY;
+            if (WakeableWait(60) == WaitResult::SessionEnd)
+                return cfg.GetSuccessExitCode(NV_S_PRODUCT_IN_USE_TIMEOUT);
         }
     }
 
@@ -579,9 +575,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
         if (const auto verResult = cfg.VerifyReleaseIntegrity(); !verResult)
         {
-            spdlog::critical("Silent update: verification failed: {}", verResult.error());
-            cfg.TryDisplayErrorDialog("Silent update failed", verResult.error());
-            return NV_E_SIGNATURE_INVALID;
+            spdlog::critical("Silent update: verification failed: {}", verResult.error().message);
+            cfg.TryDisplayErrorDialog("Silent update failed", verResult.error().message);
+            return verResult.error().exitCode;
         }
 
         spdlog::info("Silent update: verification passed, launching setup");
@@ -623,10 +619,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
                 const std::string detail = setupResult.has_value()
                     ? std::format("Setup failed with exit code {}", setupResult->exitCode)
-                    : setupResult.error();
+                    : setupResult.error().message;
                 spdlog::critical("Silent update: setup failed: {}", detail);
                 cfg.TryDisplayErrorDialog("Silent update failed", detail);
-                return NV_E_SETUP_FAILED;
+                return setupResult.has_value() ? NV_E_SETUP_FAILED : setupResult.error().exitCode;
             }
 
             // Neither running nor finished with a result — treat as failure.
@@ -993,13 +989,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(20));
                     if (ImGui::Button(ICON_FK_QUESTION " Open help web page"))
                     {
-                        ShellExecuteA(
-                            nullptr,
-                            "open",
-                            cfg.GetHelpUrl().value().c_str(),
-                            nullptr, nullptr,
-                            SW_SHOWNORMAL
-                        );
+                        (void)winapi::OpenExternalUrl(*cfg.GetHelpUrl());
                     }
                 }
 
@@ -1038,6 +1028,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                         {
                             if (const auto r = cfg.SetUpdatesDisabled(true); !r)
                             {
+                                status = NV_E_UPDATES_DISABLED_WRITE_FAILED;
+                                spdlog::error("Failed to disable update notifications: {}", r.error());
                                 cfg.TryDisplayErrorDialog("Failed to disable update notifications", r.error());
                             }
                             else
@@ -1361,8 +1353,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                         {
                             if (!cfg.GetVerifyStatus().has_value())
                             {
-                                spdlog::error("Failed to start verification task: {}", launched.error());
-                                cfg.SetLastDownloadError(launched.error());
+                                spdlog::error("Failed to start verification task: {}", launched.error().message);
+                                cfg.SetLastDownloadError(launched.error().message);
+                                status = launched.error().exitCode;
                                 instStep = DownloadAndInstallStep::VerificationFailed;
                                 break;
                             }
@@ -1388,8 +1381,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                             }
                             else
                             {
-                                spdlog::error("Verification failed: {}", verResult.error());
-                                cfg.SetLastDownloadError(verResult.error());
+                                spdlog::error("Verification failed: {}", verResult.error().message);
+                                cfg.SetLastDownloadError(verResult.error().message);
+                                status = verResult.error().exitCode;
                                 instStep = DownloadAndInstallStep::VerificationFailed;
                             }
                         }
@@ -1401,7 +1395,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
                         isCancelDisabled = false;
                         isBackDisabled = false;
-                        status = NV_E_SIGNATURE_INVALID;
 
                         ImGui::Text(ICON_FK_EXCLAMATION_TRIANGLE " Verification failed");
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(10));
@@ -1474,6 +1467,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
                         if (!setupStatus.has_value())
                         {
+                            status = NV_E_SETUP_FAILED;
                             instStep = DownloadAndInstallStep::InstallFailed;
                         }
                         else if (setupStatus->isRunning)
@@ -1502,16 +1496,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                                     lastExitCode   = sr.exitCode;
                                     lastWin32Error = sr.win32Error;
                                     cfg.SetLastDownloadError({});
+                                    status = NV_E_SETUP_FAILED;
                                     instStep = DownloadAndInstallStep::InstallFailed;
                                 }
                             }
                             else
                             {
-                                // Launch or extraction failure — only a descriptive string is available.
-                                spdlog::error("Setup failed: {}", setupResult.error());
+                                // Updater failure, not an installer exit code.
+                                spdlog::error("Setup failed: {}", setupResult.error().message);
                                 lastExitCode   = 0;
                                 lastWin32Error = ERROR_SUCCESS;
-                                cfg.SetLastDownloadError(setupResult.error());
+                                cfg.SetLastDownloadError(setupResult.error().message);
+                                status = setupResult.error().exitCode;
                                 instStep = DownloadAndInstallStep::InstallFailed;
                             }
                         }
@@ -1528,8 +1524,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                                                return;
                                            }
 
-                                           ShellExecuteA(nullptr, "open", cfg.GetInstallErrorUrl().value().c_str(), nullptr,
-                                                         nullptr, SW_SHOWNORMAL);
+                                           (void)winapi::OpenExternalUrl(*cfg.GetInstallErrorUrl());
                                        });
 
                         if (lastWin32Error == ERROR_SUCCESS && lastExitCode != 0)
@@ -1550,8 +1545,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                                         mappedMsg->buttonText.value_or("Open help page");
                                     if (ImGui::Button(btnLabel.c_str()))
                                     {
-                                        ShellExecuteA(nullptr, "open", mappedMsg->helpUrl->c_str(),
-                                                      nullptr, nullptr, SW_SHOWNORMAL);
+                                        (void)winapi::OpenExternalUrl(*mappedMsg->helpUrl);
                                     }
                                 }
                             }
@@ -1602,7 +1596,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
                         isCancelDisabled = false;
                         isBackDisabled = false;
-                        status = NV_E_SETUP_FAILED;
 
                     // TODO: handle error
 
@@ -1634,8 +1627,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                                 successMsg->buttonText.value_or("Open help page");
                             if (ImGui::Button(btnLabel.c_str()))
                             {
-                                ShellExecuteA(nullptr, "open", successMsg->helpUrl->c_str(),
-                                              nullptr, nullptr, SW_SHOWNORMAL);
+                                (void)winapi::OpenExternalUrl(*successMsg->helpUrl);
                             }
                         }
 

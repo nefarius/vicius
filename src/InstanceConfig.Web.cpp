@@ -4,9 +4,213 @@
 #include "SetupPayload.h"
 #include "InstanceConfig.hpp"
 
-#include <curlpp/Easy.hpp>
-#include <curlpp/Options.hpp>
+#include <charconv>
+#include <limits>
+#include <string_view>
+#include <thread>
 
+namespace
+{
+    namespace fs = std::filesystem;
+
+    std::string_view Trim(std::string_view value)
+    {
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+        while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
+        return value;
+    }
+
+    std::string_view Header(const web::HttpHeaders& headers, const char* name)
+    {
+        if (const auto it = headers.find(name); it != headers.end()) return it->second;
+        return {};
+    }
+
+    std::optional<uint64_t> ParseSize(std::string_view data)
+    {
+        if (data.empty()) return std::nullopt;
+        uint64_t value = 0;
+        const auto [end, error] = std::from_chars(data.data(), data.data() + data.size(), value);
+        if (error != std::errc{} || end != data.data() + data.size()) return std::nullopt;
+        return value;
+    }
+
+    struct ContentRange
+    {
+        uint64_t start, end, total;
+    };
+
+    std::optional<ContentRange> ParseContentRange(std::string_view data)
+    {
+        if (!data.starts_with("bytes ")) return std::nullopt;
+        data.remove_prefix(6);
+        const auto dash = data.find('-');
+        const auto slash = data.find('/');
+        if (dash == std::string_view::npos || slash == std::string_view::npos || slash <= dash)
+            return std::nullopt;
+        const auto start = ParseSize(data.substr(0, dash));
+        const auto end = ParseSize(data.substr(dash + 1, slash - dash - 1));
+        const auto total = ParseSize(data.substr(slash + 1));
+        if (!start || !end || !total || *start > *end || *end >= *total)
+            return std::nullopt;
+        return ContentRange{*start, *end, *total};
+    }
+
+    std::string_view StrongETag(std::string_view value)
+    {
+        if (value.size() < 2 || value.front() != '"' || value.back() != '"' ||
+            std::ranges::any_of(value.substr(1, value.size() - 2),
+                [](unsigned char ch) { return ch <= ' ' || ch == 0x7f || ch == '"'; }))
+            return {};
+        return value;
+    }
+
+    bool EqualWindowsName(std::wstring_view left, std::wstring_view right)
+    {
+        return CompareStringOrdinal(left.data(), static_cast<int>(left.size()), right.data(),
+                                    static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+    }
+
+    std::optional<fs::path> SanitizeAttachmentName(std::string_view name)
+    {
+        if (name.size() >= 2 && name.front() == '"' && name.back() == '"')
+            name = name.substr(1, name.size() - 2);
+        if (name.empty() || name.size() > 1020 || name.back() == '.' || name.back() == ' ' ||
+            std::ranges::any_of(name, [](unsigned char ch) {
+                return ch < ' ' || ch == 0x7f || std::string_view("/\\:<>\"|?*").find(ch) != std::string_view::npos;
+            }))
+            return std::nullopt;
+
+        wchar_t wideName[255];
+        const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(),
+                                                static_cast<int>(name.size()), wideName, 255);
+        if (length <= 0) return std::nullopt;
+        const std::wstring_view filename(wideName, length);
+        if (std::ranges::any_of(filename, [](wchar_t ch) { return ch >= 0x80 && ch <= 0x9f; }))
+            return std::nullopt;
+        auto stem = filename.substr(0, filename.find('.'));
+        while (!stem.empty() && stem.back() == ' ') stem.remove_suffix(1);
+        for (const std::wstring_view reserved : {L"CON", L"PRN", L"AUX", L"NUL", L"CLOCK$", L"CONIN$", L"CONOUT$"})
+        {
+            if (EqualWindowsName(stem, reserved)) return std::nullopt;
+        }
+        if (stem.size() == 4 && (EqualWindowsName(stem.substr(0, 3), L"COM") ||
+                                 EqualWindowsName(stem.substr(0, 3), L"LPT")) &&
+            std::wstring_view(L"0123456789\u00B9\u00B2\u00B3").find(stem.back()) != std::wstring_view::npos)
+            return std::nullopt;
+        return fs::path(filename);
+    }
+
+    std::optional<fs::path> AttachmentName(std::string_view disposition)
+    {
+        // Parse each semicolon-delimited parameter, without splitting quoted names.
+        std::optional<std::string_view> filename;
+        bool quoted = false, escaped = false, isParameter = false;
+        size_t start = 0;
+        for (size_t i = 0; i <= disposition.size(); ++i)
+        {
+            const char ch = i == disposition.size() ? ';' : disposition[i];
+            if (escaped)
+                escaped = false;
+            else if (quoted && ch == '\\')
+                escaped = true;
+            else if (ch == '"')
+                quoted = !quoted;
+            else if (!quoted && ch == ';')
+            {
+                const auto param = Trim(disposition.substr(start, i - start));
+                if (isParameter)
+                {
+                    if (const auto eq = param.find('='); eq != std::string_view::npos)
+                    {
+                        auto key = std::string(Trim(param.substr(0, eq)));
+                        std::ranges::transform(key, key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        if (key == "filename")
+                        {
+                            if (filename) return std::nullopt;
+                            filename = Trim(param.substr(eq + 1));
+                        }
+                    }
+                }
+                isParameter = true;
+                start = i + 1;
+            }
+        }
+        return !quoted && !escaped && filename ? SanitizeAttachmentName(*filename) : std::nullopt;
+    }
+
+    bool IsWithin(const fs::path& path, const fs::path& root)
+    {
+        auto part = path.begin();
+        for (const auto& parent : root)
+        {
+            if (part == path.end() || !EqualWindowsName(part->native(), parent.native())) return false;
+            ++part;
+        }
+        return true;
+    }
+
+    std::expected<fs::path, std::string> CreateStagingDirectory(const fs::path& configured)
+    {
+        std::error_code ec;
+        auto temporaryRoot = fs::temp_directory_path(ec);
+        const auto isLocalDrivePath = [](const fs::path& path) {
+            std::wstring_view native = path.native();
+            if (native.starts_with(LR"(\\?\)")) native.remove_prefix(4);
+            return native.size() >= 3 && native[1] == L':' && (native[2] == L'\\' || native[2] == L'/') &&
+                ((native[0] >= L'A' && native[0] <= L'Z') || (native[0] >= L'a' && native[0] <= L'z'));
+        };
+        if (ec || !isLocalDrivePath(temporaryRoot))
+            return std::unexpected("Could not resolve a local user temporary directory");
+        temporaryRoot = fs::canonical(temporaryRoot, ec);
+        if (ec || !isLocalDrivePath(temporaryRoot))
+            return std::unexpected("Could not resolve the user temporary directory");
+
+        auto parent = temporaryRoot;
+        if (isLocalDrivePath(configured))
+        {
+            const auto candidate = fs::weakly_canonical(configured, ec);
+            if (!ec && candidate.is_absolute() && IsWithin(candidate, temporaryRoot))
+            {
+                fs::create_directories(candidate, ec);
+                if (!ec)
+                {
+                    const auto canonical = fs::canonical(candidate, ec);
+                    if (!ec && IsWithin(canonical, temporaryRoot)) parent = canonical;
+                }
+            }
+            if (parent == temporaryRoot)
+                spdlog::debug("Using the user temporary directory for staging");
+        }
+
+        // Create the directory atomically. Never reuse an existing name (or a junction).
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            GUID id{};
+            wchar_t name[39]{};
+            if (FAILED(CoCreateGuid(&id)) || StringFromGUID2(id, name, 39) != 39)
+                return std::unexpected("Could not generate a unique download directory name");
+            auto path = parent / (std::wstring(L"Vicius-") + name);
+            if (CreateDirectoryW(path.c_str(), nullptr)) return path;
+            if (const auto error = GetLastError(); error != ERROR_ALREADY_EXISTS)
+                return std::unexpected(std::format("Could not create the download staging directory: {}",
+                                                   winapi::GetLastErrorStdStr(error)));
+        }
+        return std::unexpected("Could not reserve a unique download staging directory");
+    }
+
+    void WaitBetweenAttempts(const std::atomic_bool* cancelled = nullptr)
+    {
+        thread_local std::mt19937_64 random{std::random_device{}()};
+        const auto delay = std::chrono::milliseconds(std::uniform_int_distribution<int>{1000, 5000}(random));
+        const auto deadline = std::chrono::steady_clock::now() + delay;
+        do
+        {
+            if (cancelled && cancelled->load(std::memory_order_relaxed)) return;
+            std::this_thread::sleep_until(std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(50)));
+        } while (std::chrono::steady_clock::now() < deadline);
+    }
+}
 
 std::list<std::string> models::InstanceConfig::BuildCommonHeaders() const
 {
@@ -31,1346 +235,495 @@ std::list<std::string> models::InstanceConfig::BuildCommonHeaders() const
     std::string arch;
     switch (si.wProcessorArchitecture)
     {
-        case PROCESSOR_ARCHITECTURE_AMD64: arch = "x64";   break;
+        case PROCESSOR_ARCHITECTURE_AMD64: arch = "x64"; break;
         case PROCESSOR_ARCHITECTURE_ARM64: arch = "arm64"; break;
-        case PROCESSOR_ARCHITECTURE_INTEL: arch = "x86";   break;
+        case PROCESSOR_ARCHITECTURE_INTEL: arch = "x86"; break;
         default:                           arch = "<unknown>"; break;
     }
     lines.push_back(std::format("X-" NV_HTTP_HEADERS_NAME "-OS-Architecture: {}", arch));
 
-    for (const auto& [fst, snd] : additionalHeaders)
-        lines.push_back(std::format("X-" NV_HTTP_HEADERS_NAME "-{}: {}", fst, snd));
+    for (const auto& [key, value] : additionalHeaders)
+        lines.push_back(std::format("X-" NV_HTTP_HEADERS_NAME "-{}: {}", key, value));
 #endif
-
     return lines;
 }
 
 web::HttpGetOptions models::InstanceConfig::BuildBaseHttpOptions(const std::string& targetUrl) const
 {
     web::HttpGetOptions opts;
+    opts.allowLoopbackHttp = true;
+    opts.proxy = std::string{}; // Explicit direct; libcurl must not override Windows bypass via the environment.
+    if (!web::IsAllowedDownloadUrl(targetUrl)) return opts; // Loopback HTTP uses no proxy or DNS overrides.
 
-    // --- Proxy ---
-    const ProxyMode mode = network.has_value() ? network->proxyMode : ProxyMode::System;
-
-    switch (mode)
+    switch (network ? network->proxyMode : ProxyMode::System)
     {
         case ProxyMode::None:
-            // Force direct; an explicit empty string tells libcurl to disable proxy,
-            // including any env-var proxy that might otherwise be picked up.
-            opts.proxy = std::string{};
             break;
-
         case ProxyMode::Manual:
-            if (network.has_value() && !network->proxyUrl.empty())
-                opts.proxy = network->proxyUrl;
+            if (network) opts.proxy = network->proxyUrl;
             break;
-
         case ProxyMode::System:
         default:
-        {
-            auto detected = web::DetectSystemProxy(targetUrl);
-            if (detected.has_value())
-            {
-                spdlog::debug("System proxy detected for {}: {}", targetUrl, *detected);
-                opts.proxy = std::move(detected);
-            }
-            // else: no proxy configured in OS — leave opts.proxy empty (direct)
+            if (auto proxy = web::DetectSystemProxy(targetUrl)) opts.proxy = std::move(proxy);
             break;
-        }
     }
 
-    // --- DoH ---
-    if (network.has_value() && !network->dohUrl.empty())
-        opts.dohUrl = network->dohUrl;
-
-    // --- IP family ---
-    if (network.has_value())
+    if (network)
     {
+        opts.dohUrl = network->dohUrl;
         switch (network->ipFamily)
         {
             case IpFamily::V4: opts.ipResolve = CURL_IPRESOLVE_V4; break;
             case IpFamily::V6: opts.ipResolve = CURL_IPRESOLVE_V6; break;
-            default:           opts.ipResolve = CURL_IPRESOLVE_WHATEVER; break;
+            default: break;
         }
-    }
-
-    // --- Pinned hosts ---
-    if (network.has_value())
-    {
         for (const auto& pin : network->pinnedHosts)
         {
             if (!pin.host.empty() && !pin.address.empty())
                 opts.resolveHosts.push_back(pin.ToCurlResolveEntry());
         }
     }
-
     return opts;
 }
 
 std::expected<int, std::string> models::InstanceConfig::DownloadRelease(curl_progress_callback progressFn, const int releaseIndex)
 {
-    UNREFERENCED_PARAMETER(releaseIndex);
-    abortDownloadRequested.store(false, std::memory_order_relaxed);
+    if (releaseIndex < 0 || static_cast<size_t>(releaseIndex) >= remote.releases.size())
+        return std::unexpected("Invalid release selected for download");
+    const auto cancelled = [this] { return abortDownloadRequested.load(std::memory_order_relaxed); };
+    if (cancelled()) return std::unexpected("Download cancelled.");
 
-    std::string downloadLocation;
-
+    fs::path configured;
     if (!merged.downloadLocation.input.empty())
     {
-        const auto& rendered = RenderInjaTemplate(merged.downloadLocation.input, merged.downloadLocation.data);
-
-        if (nefarius::winapi::fs::DirectoryCreate(rendered))
+        const auto rendered = RenderInjaTemplate(merged.downloadLocation.input, merged.downloadLocation.data);
+        if (!rendered) return std::unexpected(std::format("Invalid download location template: {}", rendered.error()));
+        if (rendered->find('\0') != std::string::npos)
+            return std::unexpected("Invalid NUL character in the configured download location");
+        configured = fs::path(std::u8string(rendered->begin(), rendered->end()));
+    }
+    const auto staging = CreateStagingDirectory(configured);
+    if (!staging) return std::unexpected(staging.error());
+    bool published = false;
+    const auto cleanup = sg::make_scope_guard([&]() noexcept {
+        if (!published)
         {
-            downloadLocation = rendered;
+            std::error_code ignored;
+            fs::remove_all(*staging, ignored);
         }
-        else
+    });
+
+    auto& release = remote.releases[releaseIndex];
+    std::vector<std::string_view> urls{release.downloadUrl};
+    if (release.mirrorUrls) urls.insert(urls.end(), release.mirrorUrls->begin(), release.mirrorUrls->end());
+    const std::optional<uint64_t> configuredSize = release.downloadSize;
+    if (configuredSize && *configuredSize > static_cast<uint64_t>((std::numeric_limits<curl_off_t>::max)()))
+        return std::unexpected("Release download size exceeds the supported range");
+    std::string failure = "No allowed download URL is available";
+
+    for (size_t urlIndex = 0; urlIndex < urls.size(); ++urlIndex)
+    {
+        if (cancelled()) return std::unexpected("Download cancelled.");
+        const auto candidate = urls[urlIndex];
+        if (!web::IsAllowedDownloadUrl(candidate, true)) continue;
+        if (urlIndex != 0)
+            spdlog::warn("Switching to mirror URL ({}/{})", urlIndex + 1, urls.size());
+        const std::string url(candidate);
+        auto opts = BuildBaseHttpOptions(url);
+        opts.userAgent = std::format("{}/{}", appFilename, appVersion.str());
+        opts.headers = BuildCommonHeaders();
+        opts.headers.push_back("Accept-Encoding: identity");
+        opts.timeoutSecs = MAX_TIMEOUT_SECS;
+        opts.maxRedirects = MAX_REDIRECTS;
+        const auto extension = setuppayload::ExtensionFromUrl(candidate).value_or("tmp");
+        // The partial file never has an installer extension and is never published.
+        const auto partial = *staging / L"download.part";
+        uint64_t offset = 0;
+        std::string validator;
+        std::optional<uint64_t> representationSize;
+        std::optional<fs::path> attachment;
+
+        for (int attempt = 0; attempt < MAX_RETRY_COUNT; ++attempt)
         {
-            spdlog::error("Failed to create download location {}, defaulting to TEMP path", rendered);
+            if (cancelled()) return std::unexpected("Download cancelled.");
+            const bool resuming = offset != 0;
+            std::ofstream output(partial, std::ios::binary | (resuming ? std::ios::app : std::ios::trunc));
+            if (!output) return std::unexpected("Could not open the staged download for writing");
 
-            if (const auto tmp = winapi::GetUserTemporaryDirectory(); tmp)
-                downloadLocation = *tmp;
-        }
-    }
-    else
-    {
-        if (const auto tmp = winapi::GetUserTemporaryDirectory(); tmp)
-            downloadLocation = *tmp;
-    }
-
-    // if we're still empty, the previous methods all failed
-    if (downloadLocation.empty())
-    {
-        // fallback to writable location for all users
-        const auto programDataDir = winapi::GetProgramDataPath();
-        if (!programDataDir)
-        {
-            spdlog::error("Failed to get %ProgramData% directory: {}", programDataDir.error());
-            return std::unexpected(programDataDir.error());
-        }
-
-        // build new absolute path, e.g. "C:\ProgramData\nefarius\HidHide\downloads" or "C:\ProgramData\Updater\downloads"
-        const std::filesystem::path subDir = manufacturer.empty() ? appFilename : std::filesystem::path(manufacturer) / product;
-        const std::filesystem::path targetDirectory = std::filesystem::path(*programDataDir) / subDir / "downloads";
-
-        // ensure this location can be created
-        if (!nefarius::winapi::fs::DirectoryCreate(targetDirectory.string()))
-        {
-            spdlog::error("Failed to create fallback download location {}, error: {:#x}", targetDirectory,
-                          GetLastError());
-            return std::unexpected(std::format("Failed to create download directory '{}': {}", targetDirectory.string(),
-                                               winapi::GetLastErrorStdStr()));
-        }
-
-        downloadLocation = targetDirectory.string();
-    }
-
-    std::string tempFile{};
-
-    auto& release = GetSelectedRelease();
-
-    // Build the ordered list of download URLs: primary first, then mirrors.
-    std::vector<std::string> candidateDownloadUrls;
-    candidateDownloadUrls.push_back(release.downloadUrl);
-    if (release.mirrorUrls.has_value())
-    {
-        for (const auto& m : release.mirrorUrls.value())
-            candidateDownloadUrls.push_back(m);
-    }
-
-    // Reuse existing temp file if present (allows resuming across user retries)
-    if (release.localTempFilePath.empty())
-    {
-        const auto extension = setuppayload::ExtensionFromUrl(release.downloadUrl).value_or(std::string{});
-        const auto newTempFile = winapi::GetNewTemporaryFile(downloadLocation, extension);
-        if (!newTempFile)
-        {
-            spdlog::error("Failed to get temporary file name: {}", newTempFile.error());
-            return std::unexpected(newTempFile.error());
-        }
-        tempFile = *newTempFile;
-
-        spdlog::debug("tempFile = {}", tempFile);
-        release.localTempFilePath = tempFile;
-    }
-    else
-    {
-        spdlog::debug("Using existing temp file {}", release.localTempFilePath);
-    }
-
-    std::ofstream outStream{};
-    const std::ios_base::iostate exceptionMask = outStream.exceptions() | std::ios::failbit;
-    outStream.exceptions(exceptionMask);
-
-    int retryCount = MAX_RETRY_COUNT;
-    long currentTimeoutSecs = MAX_TIMEOUT_SECS;
-    constexpr long kMaxTimeoutSecs = MAX_TIMEOUT_SECS_TOTAL;
-    std::string lastFailureDetails{};
-    std::optional<std::filesystem::path> cachedAttachmentName{};
-
-    // Mirror-failover outer loop — iterates when all retries on a URL are exhausted.
-    for (size_t urlIdx = 0; urlIdx < candidateDownloadUrls.size(); ++urlIdx)
-    {
-    const std::string& currentDownloadUrl = candidateDownloadUrls[urlIdx];
-
-    if (urlIdx > 0)
-    {
-        spdlog::warn("Switching to mirror URL ({}/{}): {}", urlIdx + 1, candidateDownloadUrls.size(), currentDownloadUrl);
-
-        // Reset retry state for the new mirror.
-        retryCount = MAX_RETRY_COUNT;
-        currentTimeoutSecs = MAX_TIMEOUT_SECS;
-        lastFailureDetails.clear();
-        cachedAttachmentName.reset();
-
-        // Discard the partial temp file — mirror may serve different content/layout.
-        if (!release.localTempFilePath.empty())
-        {
-            try
+            auto attemptOpts = opts;
+            web::HttpTransferCallbacks callbacks;
+            if (resuming)
             {
-                if (outStream.is_open()) outStream.close();
-                outStream.open(release.localTempFilePath.string(), std::ios::binary | std::ios::trunc);
-                outStream.close();
+                // Never append bytes from a different URL/representation. If a CDN starts
+                // redirecting, restart the full download and follow the redirect normally.
+                attemptOpts.maxRedirects = 0;
+                attemptOpts.headers.push_back("If-Range: " + validator);
+                callbacks.range = std::format("{}-", offset);
             }
-            catch (...) {}
-        }
-    }
-
-    // Resolve network options for this URL (proxy, DoH, pins, IP family).
-    const web::HttpGetOptions baseNetOpts = BuildBaseHttpOptions(currentDownloadUrl);
-
-    auto tryGetHeader = [](const auto& headers, const std::string& key) -> std::string
-    {
-        if (const auto it = headers.find(key); it != headers.end())
-        {
-            return it->second;
-        }
-
-        // Some stacks may lowercase header names.
-        std::string lowerKey = key;
-        for (auto& ch : lowerKey)
-        {
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        }
-        if (const auto it2 = headers.find(lowerKey); it2 != headers.end())
-        {
-            return it2->second;
-        }
-
-        return {};
-    };
-
-    auto tryParseTotalSizeFromContentRange = [](const std::string& contentRange) -> std::optional<uint64_t>
-    {
-        // Format: "bytes <start>-<end>/<total>" (total may be "*")
-        if (contentRange.empty())
-        {
-            return std::nullopt;
-        }
-
-        const auto slash = contentRange.find('/');
-        if (slash == std::string::npos || slash + 1 >= contentRange.size())
-        {
-            return std::nullopt;
-        }
-
-        const std::string totalPart = contentRange.substr(slash + 1);
-        if (totalPart == "*")
-        {
-            return std::nullopt;
-        }
-
-        try
-        {
-            return static_cast<uint64_t>(std::stoull(totalPart));
-        }
-        catch (...)
-        {
-            return std::nullopt;
-        }
-    };
-
-    auto getLocalSize = [&]() -> uint64_t
-    {
-        std::error_code ec;
-        if (!release.localTempFilePath.empty() && std::filesystem::exists(release.localTempFilePath, ec) && !ec)
-        {
-            const auto sz = std::filesystem::file_size(release.localTempFilePath, ec);
-            return ec ? 0ULL : static_cast<uint64_t>(sz);
-        }
-        return 0ULL;
-    };
-
-    while (true)
-    {
-        if (abortDownloadRequested.load(std::memory_order_relaxed))
-        {
-            spdlog::info("Download aborted before starting next attempt");
-            return std::unexpected("Download cancelled.");
-        }
-
-        const auto ua = std::format("{}/{}", appFilename, appVersion.str());
-
-        std::optional<uint64_t> expectedSize{};
-        if (release.downloadSize.has_value())
-        {
-            expectedSize = static_cast<uint64_t>(release.downloadSize.value());
-        }
-
-        uint64_t localSize = getLocalSize();
-
-        if (expectedSize.has_value() && localSize == expectedSize.value())
-        {
-            spdlog::info("Local file already complete ({} bytes), skipping download", localSize);
-            return httplib::OK_200;
-        }
-
-        // Without an expected size, reuse a non-empty local file only when a checksum is
-        // configured downstream -- the checksum verification will catch any truncated or
-        // interrupted file.  Without that backstop an interrupted temp file would be
-        // accepted silently (especially in WhenPresent Authenticode mode), so we fall
-        // through and let the server respond; a 416 is already handled below by restarting.
-        if (!expectedSize.has_value() && localSize > 0 && release.checksum.has_value())
-        {
-            spdlog::info("Reusing existing local download ({} bytes), checksum will verify integrity", localSize);
-            return httplib::OK_200;
-        }
-
-        // If local size exceeds expected, drop it and start over
-        if (expectedSize.has_value() && localSize > expectedSize.value())
-        {
-            spdlog::warn("Local temp file is larger than expected ({} > {}), truncating and restarting",
-                         localSize, expectedSize.value());
-            localSize = 0;
-        }
-
-        const bool wantsResume = localSize > 0;
-
-        const std::ios::openmode openMode =
-            std::ios::binary | (wantsResume ? std::ios::app : std::ios::trunc);
-
-        try
-        {
-            outStream.open(release.localTempFilePath.string(), openMode);
-        }
-        catch (std::ios_base::failure& e)
-        {
-            spdlog::error("Failed to open file {}, error {}", release.localTempFilePath, e.what());
-            return std::unexpected(std::format("Failed to open temporary file '{}': {}", release.localTempFilePath.string(), e.what()));
-        }
-
-        spdlog::debug("Starting release download from {} (timeout {}s, mirror {}/{})",
-                      currentDownloadUrl, currentTimeoutSecs, urlIdx + 1, candidateDownloadUrls.size());
-        if (wantsResume)
-        {
-            const auto rangeHeader = std::format("bytes={}-", localSize);
-            spdlog::info("Attempting to resume download at offset {} (Range: {})", localSize, rangeHeader);
-        }
-
-        struct CurlHeaderCollector
-        {
-            std::unordered_map<std::string, std::string> fields{};
-            long lastHttpCode{0};
-            bool abortBecauseRangeIgnored{false};
-        };
-
-        CurlHeaderCollector headerCollector{};
-
-        auto trimInPlace = [](std::string& s)
-        {
-            auto isSpace = [](unsigned char c) { return std::isspace(c) != 0; };
-            while (!s.empty() && isSpace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
-            while (!s.empty() && isSpace(static_cast<unsigned char>(s.back()))) s.pop_back();
-        };
-
-        // Note: this curlpp version expects std::function callbacks WITHOUT userdata.
-        // We capture required state in lambdas instead.
-        auto headerCallback = [&](char* buffer, size_t size, size_t nitems) -> size_t
-        {
-            const size_t bytes = size * nitems;
-            if (buffer == nullptr || bytes == 0)
-            {
-                return bytes;
-            }
-
-            std::string line(buffer, buffer + bytes);
-
-            // Status line, e.g. "HTTP/1.1 206 Partial Content"
-            if (line.rfind("HTTP/", 0) == 0)
-            {
-                const auto firstSpace = line.find(' ');
-                if (firstSpace != std::string::npos && (firstSpace + 4) <= line.size())
+            uint64_t written = 0;
+            bool accepted = false, invalidResponse = false, writeError = false, wasCancelled = false;
+            std::optional<uint64_t> responseBytes;
+            std::optional<uint64_t> total;
+            std::string etag;
+            callbacks.progress = [&](curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow) {
+                wasCancelled = cancelled() || (progressFn && progressFn(
+                    nullptr, dltotal ? static_cast<double>(offset) + static_cast<double>(dltotal) : 0.0,
+                    static_cast<double>(offset) + static_cast<double>(dlnow),
+                    static_cast<double>(ultotal), static_cast<double>(ulnow)) != 0);
+                return wasCancelled ? 1 : 0;
+            };
+            const auto rejectResponse = [&] {
+                invalidResponse = true;
+                return false;
+            };
+            callbacks.write = [&](long status, const web::HttpHeaders& headers, std::string_view bytes) {
+                if (cancelled()) return false;
+                if (!accepted)
                 {
-                    try
+                    const auto encoding = Header(headers, "content-encoding");
+                    etag = StrongETag(Header(headers, "etag"));
+                    const auto length = Header(headers, "content-length");
+                    responseBytes = ParseSize(length);
+                    if ((!encoding.empty() && _stricmp(std::string(encoding).c_str(), "identity") != 0) ||
+                        (headers.contains("content-length") && !responseBytes))
+                        return rejectResponse();
+
+                    if (resuming)
                     {
-                        headerCollector.lastHttpCode = std::stol(line.substr(firstSpace + 1, 3));
-                    }
-                    catch (...)
-                    {
-                        // ignore
-                    }
-                }
-
-                return bytes;
-            }
-
-            const auto colon = line.find(':');
-            if (colon == std::string::npos)
-            {
-                return bytes;
-            }
-
-            std::string key = line.substr(0, colon);
-            std::string value = line.substr(colon + 1);
-
-            // Trim whitespace and CRLF
-            auto isSpace = [](unsigned char c) { return std::isspace(c) != 0; };
-            while (!key.empty() && isSpace(static_cast<unsigned char>(key.back()))) key.pop_back();
-            while (!value.empty() && (value.back() == '\r' || value.back() == '\n')) value.pop_back();
-            while (!value.empty() && isSpace(static_cast<unsigned char>(value.front()))) value.erase(value.begin());
-            while (!value.empty() && isSpace(static_cast<unsigned char>(value.back()))) value.pop_back();
-
-            if (!key.empty())
-            {
-                headerCollector.fields[ key ] = value;
-            }
-
-            return bytes;
-        };
-
-        auto writeCallback = [&](char* ptr, size_t size, size_t nmemb) -> size_t
-        {
-            const size_t bytes = size * nmemb;
-            if (ptr == nullptr || bytes == 0)
-            {
-                return bytes;
-            }
-
-            // If we attempted to resume but the server ignores Range (responds 200),
-            // abort before writing any body bytes to avoid corrupting the local file.
-            if (wantsResume && headerCollector.lastHttpCode == 200)
-            {
-                headerCollector.abortBecauseRangeIgnored = true;
-                return 0;
-            }
-
-            try
-            {
-                outStream.write(ptr, static_cast<std::streamsize>(bytes));
-                return bytes;
-            }
-            catch (...)
-            {
-                return 0; // abort transfer
-            }
-        };
-
-        // Build common vendor + additional headers via the shared helper
-        std::list<std::string> headerLines = BuildCommonHeaders();
-
-        // CURLOPT_RESOLVE list must outlive perform().
-        curl_slist* downloadResolveList = nullptr;
-
-        curlpp::Easy req;
-        req.setOpt(curlpp::options::Url(currentDownloadUrl));
-        req.setOpt(curlpp::options::UserAgent(ua));
-        req.setOpt(curlpp::options::FollowLocation(true));
-        req.setOpt(curlpp::options::MaxRedirs(MAX_REDIRECTS));
-        if (auto redir = web::RestrictRedirectProtocols(req.getHandle()); !redir)
-        {
-            if (downloadResolveList) { curl_slist_free_all(downloadResolveList); downloadResolveList = nullptr; }
-            try { outStream.close(); } catch (...) {}
-            spdlog::error("{}", redir.error());
-            return std::unexpected(redir.error());
-        }
-        req.setOpt(curlpp::options::HttpHeader(headerLines));
-
-        // Prefer "stall" timeouts: don't abort if bytes still trickle in.
-        req.setOpt(curlpp::options::ConnectTimeout(60));
-        req.setOpt(curlpp::options::LowSpeedLimit(1));
-        req.setOpt(curlpp::options::LowSpeedTime(currentTimeoutSecs));
-
-        // Network resilience options from sidecar NetworkConfig
-        if (baseNetOpts.proxy.has_value())
-            req.setOpt(curlpp::options::Proxy(baseNetOpts.proxy.value()));
-        if (baseNetOpts.ipResolve != CURL_IPRESOLVE_WHATEVER)
-            req.setOpt(curlpp::options::IpResolve(baseNetOpts.ipResolve));
-        if (!baseNetOpts.dohUrl.empty())
-            curl_easy_setopt(req.getHandle(), CURLOPT_DOH_URL, baseNetOpts.dohUrl.c_str());
-        if (!baseNetOpts.resolveHosts.empty())
-        {
-            for (const auto& entry : baseNetOpts.resolveHosts)
-                downloadResolveList = curl_slist_append(downloadResolveList, entry.c_str());
-            curl_easy_setopt(req.getHandle(), CURLOPT_RESOLVE, downloadResolveList);
-        }
-
-        // Streaming write + header collection
-        req.setOpt(curlpp::options::WriteFunction(writeCallback));
-        req.setOpt(curlpp::options::HeaderFunction(headerCallback));
-
-        // Progress (always enabled so we can abort on shutdown)
-        auto progressCallback = [this, progressFn](double dltotal, double dlnow, double ultotal, double ulnow) -> int
-        {
-            if (abortDownloadRequested.load(std::memory_order_relaxed))
-            {
-                return 1; // abort transfer
-            }
-
-            if (progressFn != nullptr)
-            {
-                return progressFn(nullptr, dltotal, dlnow, ultotal, ulnow);
-            }
-
-            return 0;
-        };
-        req.setOpt(curlpp::options::NoProgress(false));
-        req.setOpt(curlpp::options::ProgressFunction(progressCallback));
-
-        // Resume
-        if (wantsResume)
-        {
-#ifdef CURLOPT_RESUME_FROM_LARGE
-            req.setOpt(curlpp::options::ResumeFromLarge(static_cast<curl_off_t>(localSize)));
-#else
-            req.setOpt(curlpp::options::ResumeFrom(static_cast<long>(localSize)));
-#endif
-        }
-
-        int code = httplib::OK_200;
-        try
-        {
-            req.perform();
-
-            if (downloadResolveList) { curl_slist_free_all(downloadResolveList); downloadResolveList = nullptr; }
-
-            // If we didn't parse an HTTP status line, treat as OK (best-effort).
-            code = headerCollector.lastHttpCode != 0 ? static_cast<int>(headerCollector.lastHttpCode) : httplib::OK_200;
-        }
-        catch (const curlpp::RuntimeError& e)
-        {
-            if (downloadResolveList) { curl_slist_free_all(downloadResolveList); downloadResolveList = nullptr; }
-
-            if (abortDownloadRequested.load(std::memory_order_relaxed))
-            {
-                spdlog::info("Download aborted");
-                return std::unexpected("Download cancelled.");
-            }
-
-            // If we aborted because the server ignored the Range request, restart from scratch.
-            if (headerCollector.abortBecauseRangeIgnored)
-            {
-                spdlog::warn("Server ignored resume (returned 200), restarting from scratch");
-                try
-                {
-                    outStream.close();
-                    outStream.open(release.localTempFilePath.string(), std::ios::binary | std::ios::trunc);
-                    outStream.close();
-                }
-                catch (...)
-                {
-                    // ignore
-                }
-
-                // Retry without consuming a retry slot.
-                continue;
-            }
-
-            std::string msg = e.what();
-            if (headerCollector.lastHttpCode != 0)
-            {
-                msg = std::format("HTTP {}: {}", headerCollector.lastHttpCode, msg);
-            }
-
-            lastFailureDetails = msg;
-
-            // Best-effort mapping: detect timeout text to enable backoff.
-            const bool isTimeout =
-                msg.find("Timeout") != std::string::npos ||
-                msg.find("timeout") != std::string::npos ||
-                msg.find("timed out") != std::string::npos ||
-                msg.find("Timed out") != std::string::npos;
-
-            if (isTimeout)
-            {
-                code = static_cast<int>(CURLE_OPERATION_TIMEDOUT);
-            }
-            else if (headerCollector.lastHttpCode >= 400 && headerCollector.lastHttpCode < 600)
-            {
-                // Prefer the HTTP status if we have one, so UI can show status text.
-                code = static_cast<int>(headerCollector.lastHttpCode);
-            }
-            else
-            {
-                // Generic cURL-ish failure so UI doesn't show an empty enum name.
-                code = static_cast<int>(CURLE_RECV_ERROR);
-            }
-        }
-        catch (const curlpp::LogicError& e)
-        {
-            if (downloadResolveList) { curl_slist_free_all(downloadResolveList); downloadResolveList = nullptr; }
-            spdlog::error("cURLpp logic error: {}", e.what());
-            lastFailureDetails = e.what();
-            code = static_cast<int>(CURLE_FAILED_INIT);
-        }
-
-        try { outStream.close(); } catch (...) { }
-
-        const auto& headers = headerCollector.fields;
-
-        // Update expected size from headers if not provided by server JSON
-        if (!expectedSize.has_value())
-        {
-            if (const auto cr = tryGetHeader(headers, "Content-Range"); !cr.empty())
-            {
-                expectedSize = tryParseTotalSizeFromContentRange(cr);
-            }
-            else if (code == httplib::OK_200)
-            {
-                const auto cl = tryGetHeader(headers, "Content-Length");
-                if (!cl.empty())
-                {
-                    try
-                    {
-                        expectedSize = static_cast<uint64_t>(std::stoull(cl));
-                    }
-                    catch (...)
-                    {
-                        // ignore
-                    }
-                }
-            }
-        }
-
-        const uint64_t finalSize = getLocalSize();
-
-        // Accepts only a bare basename: strips one matching pair of surrounding quotes,
-        // trims whitespace, then rejects anything that isn't a plain filename - empty
-        // names, ".", "..", path separators, drive prefixes, and absolute/rooted paths.
-        // A server (or a MITM on a downgraded connection) controls this header, so it
-        // must never be trusted to name an arbitrary filesystem location.
-        auto sanitizeContentDispositionFilename = [](std::string name) -> std::optional<std::filesystem::path>
-        {
-            if (name.size() >= 2 && name.front() == '"' && name.back() == '"')
-            {
-                name = name.substr(1, name.size() - 2);
-            }
-
-            auto isSpace = [](unsigned char c) { return std::isspace(c) != 0; };
-            while (!name.empty() && isSpace(static_cast<unsigned char>(name.front()))) name.erase(name.begin());
-            while (!name.empty() && isSpace(static_cast<unsigned char>(name.back())))  name.pop_back();
-
-            if (name.empty() || name == "." || name == "..")
-            {
-                return std::nullopt;
-            }
-
-            // A bare basename never contains a separator; reject outright rather than
-            // trying to interpret it as a (possibly traversal-laden) path.
-            if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos)
-            {
-                return std::nullopt;
-            }
-
-            const std::filesystem::path candidate(name);
-            if (candidate.is_absolute() || candidate.has_root_name() || candidate.has_root_directory())
-            {
-                return std::nullopt;
-            }
-
-            return candidate;
-        };
-
-        auto tryExtractFilenameFromContentDisposition =
-          [&sanitizeContentDispositionFilename](const std::string& cdHeader) -> std::optional<std::filesystem::path>
-        {
-            if (cdHeader.empty())
-            {
-                return std::nullopt;
-            }
-
-            std::vector<std::string> arguments;
-            char dl = ';';
-            size_t start = 0, end = 0;
-
-            while ((start = cdHeader.find_first_not_of(dl, end)) != std::string::npos)
-            {
-                end = cdHeader.find(dl, start);
-                arguments.push_back(cdHeader.substr(start, end - start));
-            }
-
-            if (arguments.size() < 2)
-            {
-                return std::nullopt;
-            }
-
-            const auto& filename = arguments[ 1 ];
-            std::regex productRegex("filename=(.*)", std::regex_constants::icase);
-            auto matchesBegin = std::sregex_iterator(filename.begin(), filename.end(), productRegex);
-            auto matchesEnd = std::sregex_iterator();
-
-            if (matchesBegin == matchesEnd)
-            {
-                return std::nullopt;
-            }
-
-            const std::smatch& match = *matchesBegin;
-
-            auto sanitized = sanitizeContentDispositionFilename(match[ 1 ].str());
-            if (!sanitized.has_value())
-            {
-                spdlog::warn("Rejecting Content-Disposition filename '{}': not a plain basename", match[ 1 ].str());
-            }
-            return sanitized;
-        };
-
-        // Treat 206 as success only if file size matches expected
-        if (code == httplib::PartialContent_206)
-        {
-            if (expectedSize.has_value() && finalSize == expectedSize.value())
-            {
-                spdlog::info("Resumed download completed successfully ({} bytes)", finalSize);
-                code = httplib::OK_200; // normalize
-            }
-            else
-            {
-                spdlog::warn("Partial Content received but file is incomplete ({} of {}), will retry",
-                             finalSize, expectedSize.value_or(0ULL));
-                lastFailureDetails = std::format("HTTP 206 Partial Content but file is incomplete ({} of {})",
-                                                 finalSize, expectedSize.value_or(0ULL));
-            }
-        }
-
-        // If we attempted to resume but server says the range is not satisfiable, restart download.
-        if (wantsResume && code == httplib::RangeNotSatisfiable_416)
-        {
-            spdlog::warn("Server responded 416 to Range request, truncating and restarting");
-            try
-            {
-                outStream.open(release.localTempFilePath.string(), std::ios::binary | std::ios::trunc);
-                outStream.close();
-            }
-            catch (std::ios_base::failure& e)
-            {
-                spdlog::error("Failed to truncate file {}, error {}", release.localTempFilePath, e.what());
-                return std::unexpected(std::format("Failed to truncate temporary file for restart: {}", e.what()));
-            }
-        }
-
-        // try to grab original filename (may be missing on some retries/ranged requests)
-        const auto cd = tryGetHeader(headers, "Content-Disposition");
-        if (!cd.empty())
-        {
-            spdlog::debug("Content-Disposition header value: {}", cd);
-            if (auto parsed = tryExtractFilenameFromContentDisposition(cd); parsed.has_value())
-            {
-                cachedAttachmentName = parsed.value();
-            }
-        }
-        else
-        {
-            spdlog::debug("Content-Disposition header value: <empty>");
-        }
-
-        // attempt to get true filename (use cached name if this attempt omitted it)
-        if (code == httplib::OK_200)
-        {
-            std::optional<std::filesystem::path> attachmentName{};
-            if (auto parsed = tryExtractFilenameFromContentDisposition(cd); parsed.has_value())
-            {
-                attachmentName = parsed.value();
-            }
-            else if (cachedAttachmentName.has_value())
-            {
-                attachmentName = cachedAttachmentName.value();
-            }
-
-            if (attachmentName.has_value())
-            {
-                std::filesystem::path newLocation = release.localTempFilePath;
-                newLocation.replace_filename(attachmentName.value());
-
-                // Defense in depth: the sanitizer above already rejects separators and
-                // rooted paths, but re-confirm the rename target still resolves inside the
-                // download directory before touching the filesystem.
-                const auto expectedParent = release.localTempFilePath.parent_path().lexically_normal();
-                const auto resolvedParent = newLocation.parent_path().lexically_normal();
-                if (resolvedParent != expectedParent)
-                {
-                    spdlog::warn("Rejecting Content-Disposition filename '{}': resolves outside download directory {}",
-                                 attachmentName->string(), expectedParent);
-                }
-                // If the server-supplied filename already matches our current path, don't "rename".
-                // Otherwise we'd delete the file and then fail to move it (ERROR_FILE_NOT_FOUND).
-                else if (newLocation == release.localTempFilePath)
-                {
-                    spdlog::debug("Skipping rename; already named {}", newLocation);
-                }
-                else
-                {
-                    spdlog::debug("Renaming {} to {}", release.localTempFilePath, newLocation);
-
-                    DeleteFileA(newLocation.string().c_str());
-
-                    // some setups with bootstrappers (like InnoSetup) require the original .exe extension
-                    // otherwise it will fail to launch itself elevated with a "ShellExecuteEx failed" error.
-                    if (!MoveFileA(release.localTempFilePath.string().c_str(), newLocation.string().c_str()))
-                    {
-                        spdlog::error("Failed to rename {} to {}, error: {:#x}", release.localTempFilePath,
-                                      newLocation, GetLastError());
+                        const auto range = ParseContentRange(Header(headers, "content-range"));
+                        if (status != 206 || !range || range->start != offset ||
+                            etag != validator || (representationSize && range->total != *representationSize))
+                            return rejectResponse();
+                        total = range->total;
+                        const auto rangeBytes = range->end - range->start + 1;
+                        if (responseBytes && *responseBytes != rangeBytes) return rejectResponse();
+                        responseBytes = rangeBytes;
                     }
                     else
                     {
-                        release.localTempFilePath = newLocation;
+                        if (status != 200 || headers.contains("content-range")) return rejectResponse();
+                        total = responseBytes;
                     }
+                    if (configuredSize && total && *total != *configuredSize) return rejectResponse();
+                    if (const auto disposition = Header(headers, "content-disposition"); !disposition.empty())
+                    {
+                        if (auto name = AttachmentName(disposition)) attachment = std::move(name);
+                        else if (disposition.size() >= 10 && _strnicmp(disposition.data(), "attachment", 10) == 0)
+                            spdlog::warn("Rejecting Content-Disposition filename: expected a safe Windows basename");
+                    }
+                    accepted = true;
                 }
-            }
-        }
+                if ((responseBytes && bytes.size() > *responseBytes - written) ||
+                    bytes.size() > configuredSize.value_or(static_cast<uint64_t>((std::numeric_limits<curl_off_t>::max)())) - offset - written)
+                    return rejectResponse();
+                output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                if (!output)
+                {
+                    writeError = true;
+                    return false;
+                }
+                written += bytes.size();
+                return true;
+            };
 
-        if (code == httplib::OK_200)
-        {
-            return code;
-        }
-
-        if (code == httplib::NotFound_404)
-        {
-            spdlog::error("GET request failed with 404 from {}", currentDownloadUrl);
-            if (outStream.is_open()) outStream.close();
-            if (DeleteFileA(release.localTempFilePath.string().c_str()) == FALSE)
+            const auto transfer = web::StreamHttpGet(url, attemptOpts, callbacks);
+            output.close();
+            if (wasCancelled || cancelled()) return std::unexpected("Download cancelled.");
+            if (writeError || !output) return std::unexpected("Could not write or close the staged download");
+            if (!transfer)
             {
-                spdlog::warn("Failed to delete temporary file {}, error {:#x}, message {}", release.localTempFilePath,
-                             GetLastError(), winapi::GetLastErrorStdStr());
+                failure = transfer.error().message;
+                break;
             }
-            if ((urlIdx + 1) < candidateDownloadUrls.size())
+
+            const auto size = offset + written;
+            const auto expectedTotal = configuredSize ? configuredSize : total;
+            const bool complete = accepted && !invalidResponse && size > 0 &&
+                (!responseBytes || written == *responseBytes) && (!expectedTotal || size == *expectedTotal);
+            if (transfer->transferCode == CURLE_OK && complete)
             {
-                spdlog::warn("{} returned HTTP 404; trying next mirror", currentDownloadUrl);
-                break; // exits the while(true), outer for loop advances to next mirror
+                auto finalPath = *staging / fs::path("payload." + extension);
+                if (attachment && !EqualWindowsName(partial.filename().native(), attachment->native()))
+                    finalPath = *staging / *attachment;
+                if (!MoveFileW(partial.c_str(), finalPath.c_str()))
+                {
+                    finalPath = *staging / fs::path("payload." + extension);
+                    if (!MoveFileW(partial.c_str(), finalPath.c_str()))
+                        return std::unexpected("Could not publish the staged download");
+                }
+
+                if (!release.localTempFilePath.empty())
+                {
+                    std::error_code ec;
+                    fs::remove(release.localTempFilePath, ec);
+                    if (ec) return std::unexpected("Could not remove the previous staged download");
+                    fs::remove(release.localTempFilePath.parent_path(), ec);
+                }
+                release.localTempFilePath = std::move(finalPath);
+                published = true;
+                const auto displayPath = release.localTempFilePath.u8string();
+                spdlog::debug("tempFile = {}", std::string(displayPath.begin(), displayPath.end()));
+                return httplib::OK_200;
             }
-            return std::unexpected("HTTP 404: Not Found");
-        }
 
-        if (--retryCount > 0)
-        {
-            spdlog::debug("Web request failed (code {}), retrying {} more time(s)", code, retryCount);
-
-            if (code == CURLE_OPERATION_TIMEDOUT)
+            const long status = transfer->httpCode;
+            if (status == httplib::NotFound_404)
             {
-                currentTimeoutSecs = std::min(currentTimeoutSecs * 2, kMaxTimeoutSecs);
-                spdlog::info("Request timeout reached, setting new timeout to {} seconds", currentTimeoutSecs);
+                failure = "HTTP 404: Not Found";
+                break;
             }
+            if (transfer->transferCode == CURLE_UNSUPPORTED_PROTOCOL)
+                failure = curl_easy_strerror(transfer->transferCode);
+            else if (status != 0 && status != 200 && status != 206)
+                failure = std::format("HTTP {}: {}", status, httplib::status_message(static_cast<int>(status)));
+            else if (invalidResponse || transfer->transferCode == CURLE_OK)
+                failure = "Download returned an invalid or incomplete response";
+            else
+                failure = curl_easy_strerror(transfer->transferCode);
 
-            std::mt19937_64 eng{std::random_device{}()};
-            std::uniform_int_distribution<> dist{1000, 5000};
-            std::this_thread::sleep_for(std::chrono::milliseconds{dist(eng)});
-            continue;
+            // A retry can resume only a validated partial response, with the same strong
+            // validator and ranged metadata. Keep it across transient error responses, but
+            // discard it when the origin ignores/refuses Range or changes its representation.
+            const bool rangeRejected = resuming && (status == 200 || status == 416 ||
+                                                    (status >= 300 && status < 400) || invalidResponse);
+            const auto code = transfer->transferCode;
+            const bool recoverable = code == CURLE_OK || code == CURLE_PARTIAL_FILE ||
+                code == CURLE_RECV_ERROR || code == CURLE_OPERATION_TIMEDOUT;
+            if (accepted && !invalidResponse && recoverable && transfer->redirectCount == 0 && !etag.empty() &&
+                !complete && size > 0 && (!expectedTotal || size < *expectedTotal))
+            {
+                validator = etag;
+                representationSize = total;
+                offset = size;
+            }
+            else if (!resuming || rangeRejected || accepted || status == 206)
+            {
+                offset = 0;
+                validator.clear();
+                representationSize.reset();
+                attachment.reset();
+            }
+            if (transfer->transferCode == CURLE_OPERATION_TIMEDOUT)
+                opts.timeoutSecs = std::min(opts.timeoutSecs * 2, static_cast<long>(MAX_TIMEOUT_SECS_TOTAL));
+            if (transfer->transferCode == CURLE_UNSUPPORTED_PROTOCOL) break;
+
+            if (attempt + 1 < MAX_RETRY_COUNT && !rangeRejected)
+                WaitBetweenAttempts(&abortDownloadRequested);
         }
-
-        auto errorMessage = magic_enum::enum_name<CURLcode>(static_cast<CURLcode>(code));
-        const std::string finalErrorMsg = !lastFailureDetails.empty()
-                                              ? lastFailureDetails
-                                              : (errorMessage.empty() ? httplib::status_message(code) : std::string(errorMessage));
-        spdlog::error("Download failed from {} with code {}, message {}", currentDownloadUrl, code, finalErrorMsg);
-
-        if ((urlIdx + 1) < candidateDownloadUrls.size())
-        {
-            spdlog::warn("Exhausted retries for {}, will try next mirror", currentDownloadUrl);
-            break; // exits the while(true), outer for loop advances to next mirror
-        }
-
-        // Keep partial file to allow resuming on next user retry (only remove on 404 above)
-        return std::unexpected(finalErrorMsg);
-    } // while(true) retry loop
-
-    } // for (urlIdx) mirror loop
-
-    // All mirrors exhausted — return the last failure
-    return std::unexpected(!lastFailureDetails.empty() ? lastFailureDetails : "All download mirrors failed");
+        spdlog::warn("Release download candidate failed: {}", failure);
+    }
+    return std::unexpected(failure);
 }
 
-// ============================================================================
-// Helpers
-// ============================================================================
-
-namespace
+std::expected<void, models::UpdaterFailure> models::InstanceConfig::RequestUpdateInfo()
 {
-    /**
-     * \brief Returns true if the URL uses HTTPS (or, in debug builds, HTTP localhost).
-     * Rejects http://, file://, and any other non-HTTPS scheme.
-     */
-    bool IsAllowedDownloadUrl(const std::string& url)
-    {
-        if (url.empty()) return false;
-
-        // HTTPS is always allowed
-        if (url.rfind("https://", 0) == 0) return true;
-
-#if !defined(NDEBUG) || defined(NV_FLAGS_ALLOW_HTTP_DOWNLOAD)
-        // In debug builds, allow plain HTTP for local test servers
-        if (url.rfind("http://localhost", 0) == 0 ||
-            url.rfind("http://127.0.0.1", 0) == 0 ||
-            url.rfind("http://[::1]", 0) == 0)
-        {
-            return true;
-        }
+    const auto serverFailure = [](std::string message) {
+        return std::unexpected(UpdaterFailure{NV_E_SERVER_RESPONSE, std::move(message)});
+    };
+    const auto ua = std::format("{}/{}", appFilename, appVersion.str());
+    std::vector<std::string> urls{updateRequestUrl};
+    urls.insert(urls.end(), fallbackUpdateRequestUrls.begin(), fallbackUpdateRequestUrls.end());
+    std::string failure = "No allowed update server URL could be reached";
+#if defined(NV_MANIFEST_PUBLIC_KEY)
+    std::optional<UpdaterFailure> missingSignature;
 #endif
 
-        return false;
-    }
-}
-
-// ============================================================================
-// RequestUpdateInfo
-// ============================================================================
-
-[[nodiscard]] std::expected<void, std::string> models::InstanceConfig::RequestUpdateInfo()
-{
-    const auto ua = std::format("{}/{}", appFilename, appVersion.str());
-    spdlog::debug("Setting User Agent to {}", ua);
-
-    long currentTimeoutSecs = MAX_TIMEOUT_SECS;
-
-    // Assemble per-request headers once; Accept header prepended here.
-    auto buildManifestHeaders = [&]() -> std::list<std::string>
+    for (size_t i = 0; i < urls.size(); ++i)
     {
-        auto lines = BuildCommonHeaders();
-        lines.push_front("Accept: application/json");
-        return lines;
-    };
-
-    std::vector<std::string> candidateUrls;
-    candidateUrls.reserve(1 + fallbackUpdateRequestUrls.size());
-    candidateUrls.push_back(updateRequestUrl);
-    candidateUrls.insert(candidateUrls.end(), fallbackUpdateRequestUrls.begin(), fallbackUpdateRequestUrls.end());
-
-    // Best-effort: try primary URL first, then fallbacks if the primary is not accessible
-    for (size_t i = 0; i < candidateUrls.size(); i++)
-    {
-        const auto& requestUrl = candidateUrls[ i ];
-
-        if (!IsAllowedDownloadUrl(requestUrl))
+        const auto& requestUrl = urls[i];
+        if (!web::IsAllowedDownloadUrl(requestUrl, true))
         {
-            spdlog::error("Manifest URL {} uses a disallowed scheme and will not be fetched", requestUrl);
-            // Treat as unavailable and try next candidate; if none remain, the
-            // outer loop exits and the caller receives the "no server reachable" error.
+            failure = "Update server URL is not allowed; an HTTPS URL is required";
             continue;
         }
 
-        spdlog::info("Requesting update info from {} ({}/{})", requestUrl, i + 1, candidateUrls.size());
-
-        // ReSharper disable once CppTooWideScopeInitStatement
-        int retryCount = 5;
-        currentTimeoutSecs = MAX_TIMEOUT_SECS;
-
-        // Whether we've already tried a DNS-fallback (DoH/pinned-IP) on this candidate URL.
+        spdlog::info("Requesting update info from {} ({}/{})", requestUrl, i + 1, urls.size());
+        auto opts = BuildBaseHttpOptions(requestUrl);
+        opts.userAgent = ua;
+        opts.headers = BuildCommonHeaders();
+        opts.headers.push_front("Accept: application/json");
+        opts.timeoutSecs = MAX_TIMEOUT_SECS;
+        opts.maxRedirects = MAX_REDIRECTS;
         bool dnsRecoveryAttempted = false;
 
-        // Base options (proxy, DoH, pinned hosts, IP family) resolved from NetworkConfig.
-        web::HttpGetOptions baseOpts = BuildBaseHttpOptions(requestUrl);
-
-        while (true)
+        for (int retries = 5; retries > 0; --retries)
         {
-            web::HttpGetOptions reqOpts  = baseOpts;
-            reqOpts.userAgent            = ua;
-            reqOpts.headers              = buildManifestHeaders();
-            reqOpts.timeoutSecs          = currentTimeoutSecs;
-            reqOpts.connectTimeoutSecs   = 60;
-            reqOpts.maxRedirects         = MAX_REDIRECTS;
-
-            auto getResult = web::HttpGet(requestUrl, reqOpts);
-
-            // Transport failure (connection error, TLS failure, stall timeout, …)
-            if (!getResult)
+            auto result = web::HttpGet(requestUrl, opts);
+            if (!result)
             {
-                const std::string& transportError = getResult.error();
-                const web::FailureKind kind = web::ClassifyTransportError(transportError);
-
-                spdlog::debug("Transport error (kind={}): {}",
-                              static_cast<int>(kind), transportError);
-
-                // DNS failure: if we have DoH or a matching pinned-host entry and haven't
-                // tried DNS recovery on this URL yet, do one immediate retry with DoH
-                // explicitly forced (even when it was already set, re-applying is harmless).
-                // Extract just the hostname from requestUrl (no scheme, port, path) so pin
-                // matching can't be fooled by a substring hit, e.g. host "example.com" must
-                // not match "evilexample.com" or "example.com.attacker.net".
-                const auto requestHost = [&]() -> std::string
+                failure = result.error().message;
+                const auto kind = web::ClassifyTransportError(result.error().code);
+                if (kind == web::FailureKind::DnsFailure && network &&
+                    !dnsRecoveryAttempted && web::IsAllowedDownloadUrl(requestUrl))
                 {
-                    auto rest = requestUrl;
-                    if (const auto schemeSep = rest.find("://"); schemeSep != std::string::npos)
-                        rest.erase(0, schemeSep + 3);
-                    const auto pathSep = rest.find_first_of("/?#");
-                    if (pathSep != std::string::npos)
-                        rest.erase(pathSep);
-                    const auto portSep = rest.rfind(':');
-                    if (portSep != std::string::npos)
-                        rest.erase(portSep);
-                    std::ranges::transform(rest, rest.begin(),
-                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                    return rest;
-                }();
-
-                const bool hasDnsRecovery =
-                    (network.has_value() && (
-                        !network->dohUrl.empty() ||
-                        std::any_of(network->pinnedHosts.begin(), network->pinnedHosts.end(),
-                            [&](const PinnedHost& p)
-                            {
-                                std::string pinHost = p.host;
-                                std::ranges::transform(pinHost, pinHost.begin(),
-                                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                                return requestHost == pinHost;
-                            })));
-
-                if (kind == web::FailureKind::DnsFailure && hasDnsRecovery && !dnsRecoveryAttempted)
-                {
-                    dnsRecoveryAttempted = true;
-                    spdlog::warn("DNS resolution failed for {}; retrying with DoH/pinned-IP recovery", requestUrl);
-                    // Force DoH on the next iteration via baseOpts (already set if dohUrl
-                    // was configured; if not, set it to Cloudflare as a last resort so the
-                    // recovery attempt actually bypasses the broken resolver).
-                    if (baseOpts.dohUrl.empty())
-                        baseOpts.dohUrl = "https://cloudflare-dns.com/dns-query";
-                    continue;
-                }
-
-                // Connection refused / TLS errors rarely self-heal — cap the remaining
-                // retry budget to at most 2 so we fail over to the next mirror quickly.
-                const bool isFastFailover =
-                    (kind == web::FailureKind::ConnectionRefused ||
-                     kind == web::FailureKind::TlsError);
-
-                if (isFastFailover && retryCount > 2)
-                    retryCount = 2;
-
-                if (--retryCount > 0)
-                {
-                    spdlog::debug("Web request failed ({}), retrying {} more time(s)", transportError, retryCount);
-
-                    if (!isFastFailover)
+                    const auto host = web::GetUrlHost(requestUrl);
+                    const bool pinned = std::ranges::any_of(network->pinnedHosts, [&](const PinnedHost& pin) {
+                        return _stricmp(host.c_str(), pin.host.c_str()) == 0;
+                    });
+                    if (pinned || !network->dohUrl.empty())
                     {
-                        std::mt19937_64 eng{std::random_device{}()};
-                        std::uniform_int_distribution<> dist{1000, 5000};
-                        std::this_thread::sleep_for(std::chrono::milliseconds{dist(eng)});
+                        dnsRecoveryAttempted = true;
+                        spdlog::warn("DNS resolution failed; retrying with DoH/pinned-IP recovery");
+                        if (opts.dohUrl.empty()) opts.dohUrl = "https://cloudflare-dns.com/dns-query";
+                        continue;
                     }
-
-                    if (kind == web::FailureKind::Timeout)
-                    {
-                        long nxt = std::lround(currentTimeoutSecs * 1.5);
-                        currentTimeoutSecs = std::min(nxt, 900L);
-                        spdlog::info("Request timeout reached, setting new timeout to {} seconds", currentTimeoutSecs);
-                    }
-
-                    continue;
                 }
-
-                spdlog::error("GET request failed: {}", transportError);
-
-                if ((i + 1) < candidateUrls.size())
-                {
-                    spdlog::warn("URL {} not accessible ({}), attempting fallback", requestUrl, transportError);
-                    break; // try next candidate URL
-                }
-
-                return std::unexpected(transportError);
+                if (kind == web::FailureKind::ConnectionRefused || kind == web::FailureKind::TlsError)
+                    retries = std::min(retries, 2);
+                else if (kind == web::FailureKind::Timeout)
+                    opts.timeoutSecs = std::min(std::lround(opts.timeoutSecs * 1.5), 900L);
+                else if (result.error().code == CURLE_BAD_FUNCTION_ARGUMENT ||
+                         result.error().code == CURLE_URL_MALFORMAT ||
+                         result.error().code == CURLE_FILESIZE_EXCEEDED)
+                    break;
+                else if (retries > 1)
+                    WaitBetweenAttempts();
+                continue;
             }
 
-            const auto& res  = *getResult;
-            const int    code = static_cast<int>(res.httpCode);
-            const std::string& body = res.body;
-
-            // HTTP-level failure (server reachable but returned an error status)
-            if (code != httplib::OK_200)
+            if (result->httpCode != httplib::OK_200)
             {
-                if (code != httplib::NotFound_404 && --retryCount > 0)
-                {
-                    spdlog::debug("Web request failed (HTTP {}), retrying {} more time(s)", code, retryCount);
-
-                    std::mt19937_64 eng{std::random_device{}()};
-                    std::uniform_int_distribution<> dist{1000, 5000};
-                    std::this_thread::sleep_for(std::chrono::milliseconds{dist(eng)});
-                    continue;
-                }
-
-                const std::string statusText = httplib::status_message(code);
-                spdlog::error("GET request failed with HTTP {}: {}", code, statusText);
-
-                if ((i + 1) < candidateUrls.size())
-                {
-                    spdlog::warn("Manifest URL returned HTTP {}, attempting fallback", code);
-                    break; // try next candidate URL
-                }
-
-                return std::unexpected(std::format("HTTP {} {}", code, statusText));
+                failure = std::format("HTTP {} {}", result->httpCode, httplib::status_message(static_cast<int>(result->httpCode)));
+                if (result->httpCode == httplib::NotFound_404) break;
+                if (retries > 1) WaitBetweenAttempts();
+                continue;
             }
 
             try
             {
-                //
-                // Layer 3: Manifest signature verification (Ed25519 / minisign)
-                // Must happen BEFORE json::parse so a tampered body is never trusted.
-                //
-                // Gates the remote security-policy override merge below (see
-                // "Trust boundary" comment further down): only a manifest that has
-                // actually passed this check may weaken/change local signature
-                // verification settings. Builds without NV_MANIFEST_PUBLIC_KEY have no
-                // way to verify a manifest at all, so this stays false unconditionally
-                // for them, which is exactly the "unsigned remote can never weaken
-                // local policy" behavior we want.
                 bool manifestSignatureVerified = false;
 #if defined(NV_MANIFEST_PUBLIC_KEY)
+                const auto sidecar = web::ManifestSignatureUrl(requestUrl);
+                if (!sidecar)
+                    return std::unexpected(UpdaterFailure{NV_E_MANIFEST_SIGNATURE_INVALID, sidecar.error()});
+                auto sigOpts = opts;
+                sigOpts.headers = BuildCommonHeaders();
+                sigOpts.timeoutSecs = MAX_TIMEOUT_SECS;
+                sigOpts.maxBodyBytes = 16 * 1024;
+                const auto signature = web::HttpGet(*sidecar, sigOpts);
+                if (!signature || signature->httpCode != httplib::OK_200 || signature->body.empty())
                 {
-                    // Derive the .minisig sidecar URL by appending ".minisig" to the manifest URL
-                    const std::string minisigUrl = requestUrl + ".minisig";
-                    spdlog::debug("Fetching manifest signature from {}", minisigUrl);
-
-                    web::HttpGetOptions sigOpts  = baseOpts;
-                    sigOpts.userAgent            = ua;
-                    sigOpts.headers              = BuildCommonHeaders();
-                    sigOpts.timeoutSecs          = MAX_TIMEOUT_SECS;
-                    sigOpts.connectTimeoutSecs   = 60;
-                    sigOpts.maxRedirects         = MAX_REDIRECTS;
-
-                    auto sigGetResult = web::HttpGet(minisigUrl, sigOpts);
-
-                    const bool sigOk = sigGetResult.has_value()
-                        && sigGetResult->httpCode == httplib::OK_200
-                        && !sigGetResult->body.empty();
-
-                    if (!sigOk)
-                    {
-                        const std::string reason = sigGetResult
-                            ? std::format("HTTP {}", sigGetResult->httpCode)
-                            : sigGetResult.error();
-                        spdlog::error("Failed to fetch manifest signature from {} ({})", minisigUrl, reason);
-
-                        if ((i + 1) < candidateUrls.size())
-                        {
-                            spdlog::warn("Manifest signature unavailable from {}, attempting fallback", requestUrl);
-                            break; // try next candidate URL
-                        }
-
-                        return std::unexpected(
-                            "Manifest signature (.minisig) could not be fetched. "
-                            "Update blocked because NV_MANIFEST_PUBLIC_KEY is configured.");
-                    }
-
-                    const auto sigResult = VerifyManifestSignature(body, sigGetResult->body);
-                    if (!sigResult)
-                    {
-                        spdlog::error("Manifest signature verification failed: {}", sigResult.error());
-                        return std::unexpected(std::format("Manifest signature invalid: {}", sigResult.error()));
-                    }
-
-                    spdlog::info("Manifest signature verified successfully");
-                    manifestSignatureVerified = true;
+                    failure = "Manifest signature (.minisig) could not be fetched. Update blocked because NV_MANIFEST_PUBLIC_KEY is configured.";
+                    missingSignature = UpdaterFailure{NV_E_MANIFEST_SIGNATURE_INVALID, failure};
+                    break; // A configured fallback may have a working sidecar.
                 }
+                const auto verified = VerifyManifestSignature(result->body, signature->body);
+                if (!verified)
+                    return std::unexpected(UpdaterFailure{NV_E_MANIFEST_SIGNATURE_INVALID,
+                        std::format("Manifest signature invalid: {}", verified.error())});
+                missingSignature.reset();
+                manifestSignatureVerified = true;
+                spdlog::info("Manifest signature verified successfully");
 #endif
 
-                const json reply = json::parse(body);
-                remote = reply.get<UpdateResponse>();
-
-                // remove releases marked as disabled
-                std::erase_if(remote.releases, [](const UpdateRelease& x) { return x.disabled.value_or(false); });
-
-                // top release is always latest by version, even if the response wasn't the right order
-                std::ranges::sort(remote.releases, [](const UpdateRelease& lhs, const UpdateRelease& rhs)
-                {
+                const auto reply = json::parse(result->body);
+                auto response = reply.get<UpdateResponse>();
+                std::erase_if(response.releases, [](const UpdateRelease& release) { return release.disabled.value_or(false); });
+                std::ranges::sort(response.releases, [](const UpdateRelease& lhs, const UpdateRelease& rhs) {
                     return util::CompareVersions(lhs.GetSemVersion(), rhs.GetSemVersion()) > 0;
                 });
 
-                //
-                // Layer 3: Rollback / downgrade protection
-                //
+                const bool allowSignaturePolicyOverride =
+                    manifestSignatureVerified && !strictVerification && authority != Authority::Local;
+                for (auto& release : response.releases)
+                {
+                    if (!web::IsAllowedDownloadUrl(release.downloadUrl, true))
+                        return serverFailure(std::format("Release '{}' uses a disallowed download URL; HTTPS is required.", release.name));
+                    if (release.mirrorUrls && !std::ranges::all_of(*release.mirrorUrls, [](const std::string& url) {
+                        return web::IsAllowedDownloadUrl(url, true);
+                    }))
+                        return serverFailure(std::format("Release '{}' uses a disallowed mirror URL; HTTPS is required.", release.name));
+                    if (!allowSignaturePolicyOverride)
+                    {
+                        release.signature.reset();
+                        release.signaturePolicy.reset();
+                        release.signatureStrategy.reset();
+                    }
+                }
+
+                if (response.instance)
+                {
+                    const auto& instance = *response.instance;
+                    if (instance.latestUrl && !web::IsAllowedDownloadUrl(*instance.latestUrl, true))
+                        return serverFailure("The self-updater URL (instance.latestUrl) is not allowed; HTTPS is required.");
+                    if (instance.latestMirrorUrls && !std::ranges::all_of(*instance.latestMirrorUrls, [](const std::string& url) {
+                        return web::IsAllowedDownloadUrl(url, true);
+                    }))
+                        return serverFailure("An instance.latestMirrorUrl is not allowed; HTTPS is required.");
+                }
+
+                auto nextMerged = merged;
+                if (authority != Authority::Local && response.shared)
+                {
+                    const auto& shared = *response.shared;
+                    if (shared.windowTitle) nextMerged.windowTitle = *shared.windowTitle;
+                    if (shared.productName) nextMerged.productName = *shared.productName;
+                    if (!forceLocalVersion)
+                    {
+                        if (shared.detectionMethod) nextMerged.detectionMethod = *shared.detectionMethod;
+                        if (shared.detection) nextMerged.detection = *shared.detection;
+                    }
+                    if (shared.installationErrorUrl) nextMerged.installationErrorUrl = *shared.installationErrorUrl;
+                    if (shared.downloadLocation) nextMerged.downloadLocation = *shared.downloadLocation;
+                    if (shared.runAsTemporaryCopy) nextMerged.runAsTemporaryCopy = *shared.runAsTemporaryCopy;
+                    if (allowSignaturePolicyOverride)
+                    {
+                        if (shared.signatureVerificationMode) nextMerged.signatureVerificationMode = *shared.signatureVerificationMode;
+                        if (shared.signaturePolicy) nextMerged.signaturePolicy = *shared.signaturePolicy;
+                        if (shared.signatureStrategy) nextMerged.signatureStrategy = *shared.signatureStrategy;
+                        if (shared.signatureConfig) nextMerged.signatureConfig = *shared.signatureConfig;
+                    }
+                    else
+                    {
+                        if (shared.signatureVerificationMode)
+                            spdlog::warn("Ignoring remote signatureVerificationMode override under the current manifest trust policy");
+                        if (shared.signaturePolicy)
+                            spdlog::warn("Ignoring remote signaturePolicy override under the current manifest trust policy");
+                        if (shared.signatureStrategy)
+                            spdlog::warn("Ignoring remote signatureStrategy override under the current manifest trust policy");
+                        if (shared.signatureConfig)
+                            spdlog::warn("Ignoring remote signatureConfig (certificate pin) override under the current manifest trust policy");
+                    }
+                    if (shared.hideRemindButton) nextMerged.hideRemindButton = *shared.hideRemindButton;
+                    if (shared.allowUserToDisableUpdates) nextMerged.allowUserToDisableUpdates = *shared.allowUserToDisableUpdates;
+                    if (shared.iconBase64) nextMerged.iconBase64 = *shared.iconBase64;
+                    if (shared.productBusyDetection) nextMerged.productBusyDetection = *shared.productBusyDetection;
+                }
+
 #if defined(NV_MANIFEST_PUBLIC_KEY)
-                if (reply.contains("manifestVersion") && reply["manifestVersion"].is_number_unsigned())
+                std::optional<uint64_t> manifestVersion;
+                if (const auto version = reply.find("manifestVersion"); version != reply.end())
                 {
-                    const uint64_t manifestVersion = reply["manifestVersion"].get<uint64_t>();
-                    if (!CheckAndUpdateManifestVersion(manifestVersion))
-                    {
-                        spdlog::error("Manifest version rollback detected (version {}), blocking update", manifestVersion);
-                        return std::unexpected(
-                            "The update manifest appears to be a downgrade attempt and has been rejected.");
-                    }
+                    if (!version->is_number_unsigned())
+                        return serverFailure("Signed manifest has an invalid manifestVersion; an unsigned integer is required.");
+                    manifestVersion = version->get<uint64_t>();
                 }
+                if (const auto checked = CheckAndUpdateManifestVersion(manifestVersion); !checked)
+                    return std::unexpected(checked.error());
 #endif
-
-                //
-                // Layer 5: Enforce HTTPS on all download URLs from the manifest
-                //
-                for (const auto& release : remote.releases)
-                {
-                    if (!IsAllowedDownloadUrl(release.downloadUrl))
-                    {
-                        spdlog::error("Release '{}' has a disallowed downloadUrl scheme: {}",
-                                      release.name, release.downloadUrl);
-                        return std::unexpected(
-                            std::format("Release '{}' uses a non-HTTPS downloadUrl which is not allowed for security reasons.",
-                                        release.name));
-                    }
-
-                    if (release.mirrorUrls.has_value())
-                    {
-                        for (const auto& mirror : release.mirrorUrls.value())
-                        {
-                            if (!IsAllowedDownloadUrl(mirror))
-                            {
-                                spdlog::error("Release '{}' has a disallowed mirrorUrl scheme: {}",
-                                              release.name, mirror);
-                                return std::unexpected(
-                                    std::format("Release '{}' has a mirrorUrl with a non-HTTPS scheme which is not allowed.",
-                                                release.name));
-                            }
-                        }
-                    }
-                }
-
-                if (remote.instance.has_value())
-                {
-                    const auto& inst = remote.instance.value();
-                    if (inst.latestUrl.has_value() && !IsAllowedDownloadUrl(inst.latestUrl.value()))
-                    {
-                        spdlog::error("instance.latestUrl has a disallowed scheme: {}", inst.latestUrl.value());
-                        return std::unexpected(
-                            "The self-updater URL (instance.latestUrl) uses a non-HTTPS scheme which is not allowed.");
-                    }
-
-                    if (inst.latestMirrorUrls.has_value())
-                    {
-                        for (const auto& mirror : inst.latestMirrorUrls.value())
-                        {
-                            if (!IsAllowedDownloadUrl(mirror))
-                            {
-                                spdlog::error("instance.latestMirrorUrls contains a disallowed scheme: {}", mirror);
-                                return std::unexpected(
-                                    "An instance.latestMirrorUrl uses a non-HTTPS scheme which is not allowed.");
-                            }
-                        }
-                    }
-                }
-
-                // bail out now if we are not supposed to obey the server settings
-                if (authority == Authority::Local || !reply.contains("shared"))
-                {
-                    spdlog::info("{} authority specified (or empty response), ignoring server parameters",
-                                 magic_enum::enum_name(authority));
-                    return {};
-                }
-
-                // merge values that can be supplied both locally and remotely
-                if (remote.shared.has_value())
-                {
-                    const auto& shared = remote.shared.value();
-                    spdlog::info("Processing remote shared configuration parameters");
-
-                    if (shared.windowTitle.has_value()) merged.windowTitle = shared.windowTitle.value();
-
-                    if (shared.productName.has_value()) merged.productName = shared.productName.value();
-
-                    // special case where we don't want the server to override what the CLI specified
-                    if (!this->forceLocalVersion)
-                    {
-                        if (shared.detectionMethod.has_value()) merged.detectionMethod = shared.detectionMethod.value();
-
-                        if (shared.detection.has_value()) merged.detection = shared.detection.value();
-                    }
-
-                    if (shared.installationErrorUrl.has_value())
-                        merged.installationErrorUrl = shared.installationErrorUrl.value();
-
-                    if (shared.downloadLocation.has_value()) merged.downloadLocation = shared.downloadLocation.value();
-
-                    if (shared.runAsTemporaryCopy.has_value()) merged.runAsTemporaryCopy = shared.runAsTemporaryCopy.value();
-
-                    // ── Trust boundary: signature verification settings from the server ──
-                    // These four fields gate whether a downloaded release binary's
-                    // Authenticode signature is checked at all (signatureVerificationMode),
-                    // how strictly (signaturePolicy), and against which identity
-                    // (signatureStrategy / signatureConfig — the certificate pin). Letting
-                    // an unverifiable manifest change them would let anyone who can answer
-                    // the manifest URL (a compromised/MITM'd server, or a captive portal)
-                    // silently turn off release-binary verification for a build that has no
-                    // way to check the manifest itself. So a remote override is only ever
-                    // honored when manifestSignatureVerified is true, i.e. the manifest
-                    // itself passed Ed25519/minisign verification against the compiled-in
-                    // NV_MANIFEST_PUBLIC_KEY above; builds without that key can never
-                    // satisfy this and always keep the local/default policy. A local
-                    // --strict-verification flag remains dominant either way.
-                    const bool allowSignaturePolicyOverride = manifestSignatureVerified && !strictVerification;
-
-                    if (shared.signatureVerificationMode.has_value())
-                    {
-                        if (allowSignaturePolicyOverride)
-                            merged.signatureVerificationMode = shared.signatureVerificationMode.value();
-                        else
-                            spdlog::warn("Ignoring remote signatureVerificationMode override: manifest was not "
-                                         "verified against a compiled-in public key, or --strict-verification is active");
-                    }
-
-                    if (shared.signaturePolicy.has_value())
-                    {
-                        if (allowSignaturePolicyOverride)
-                            merged.signaturePolicy = shared.signaturePolicy.value();
-                        else
-                            spdlog::warn("Ignoring remote signaturePolicy override: manifest was not verified "
-                                         "against a compiled-in public key, or --strict-verification is active");
-                    }
-
-                    if (shared.signatureStrategy.has_value())
-                    {
-                        if (allowSignaturePolicyOverride)
-                            merged.signatureStrategy = shared.signatureStrategy.value();
-                        else
-                            spdlog::warn("Ignoring remote signatureStrategy override: manifest was not verified "
-                                         "against a compiled-in public key, or --strict-verification is active");
-                    }
-
-                    if (shared.signatureConfig.has_value())
-                    {
-                        if (allowSignaturePolicyOverride)
-                            merged.signatureConfig = shared.signatureConfig.value();
-                        else
-                            spdlog::warn("Ignoring remote signatureConfig (certificate pin) override: manifest was "
-                                         "not verified against a compiled-in public key, or --strict-verification is active");
-                    }
-
-                    if (shared.hideRemindButton.has_value()) merged.hideRemindButton = shared.hideRemindButton.value();
-
-                    if (shared.allowUserToDisableUpdates.has_value())
-                        merged.allowUserToDisableUpdates = shared.allowUserToDisableUpdates.value();
-
-                    if (shared.iconBase64.has_value()) merged.iconBase64 = shared.iconBase64.value();
-
-                    if (shared.productBusyDetection.has_value())
-                        merged.productBusyDetection = shared.productBusyDetection.value();
-                }
-
+                remote = std::move(response);
+                merged = std::move(nextMerged);
                 return {};
             }
             catch (const json::exception& e)
             {
-                spdlog::error("Failed to parse JSON, error {}", e.what());
-
-                // Some censorship setups return HTTP 200 with non-JSON body (block pages).
-                // If configured, try fallbacks before failing hard.
-                if ((i + 1) < candidateUrls.size())
-                {
-                    spdlog::warn("Non-JSON response received, attempting fallback");
-                    break; // try next candidate URL
-                }
-
-                return std::unexpected(std::format("JSON parsing error: {}", e.what()));
+                failure = std::format("JSON parsing error: {}", e.what());
+                if (i + 1 < urls.size()) spdlog::warn("Non-JSON response received, attempting fallback");
+                break;
             }
             catch (const std::exception& e)
             {
-                spdlog::error("Unexpected error during response parsing, error {}", e.what());
-
-                if ((i + 1) < candidateUrls.size())
-                {
-                    spdlog::warn("Response parsing failed, attempting fallback");
-                    break; // try next candidate URL
-                }
-
-                return std::unexpected(std::format("Unknown error error: {}", e.what()));
+                failure = std::format("Unexpected error validating update response: {}", e.what());
+                break;
             }
         }
+        spdlog::warn("Manifest request candidate {}/{} failed: {}", i + 1, urls.size(), failure);
+        if (i + 1 < urls.size()) spdlog::warn("Manifest unavailable from this URL, attempting fallback");
     }
-
-    return std::unexpected("No update server URL could be reached");
+#if defined(NV_MANIFEST_PUBLIC_KEY)
+    // Retry fallbacks as before, but don't mask a required-sidecar failure with a later transport error.
+    if (missingSignature)
+        return std::unexpected(std::move(*missingSignature));
+#endif
+    return serverFailure(std::move(failure));
 }

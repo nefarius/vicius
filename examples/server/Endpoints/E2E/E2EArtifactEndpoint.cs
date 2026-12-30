@@ -6,7 +6,7 @@ namespace Nefarius.Vicius.Example.Server.Endpoints.E2E;
 ///     Serves raw test artifact files directly from <c>E2E_ARTIFACTS_DIR</c> on disk.
 ///     Only active when the <c>VICIUS_E2E=1</c> environment variable is set.
 /// </summary>
-internal sealed class E2EArtifactEndpoint : Endpoint<E2EArtifactRequest>
+internal sealed class E2EArtifactEndpoint(ILogger<E2EArtifactEndpoint> logger) : Endpoint<E2EArtifactRequest>
 {
     public override void Configure()
     {
@@ -57,10 +57,16 @@ internal sealed class E2EArtifactEndpoint : Endpoint<E2EArtifactRequest>
         // are written keeps the updater's download task genuinely in flight, giving the
         // harness a wide, deterministic window to close the app mid-download.
         if (req.DelayMs > 0)
+        {
+            if (req.Name == "payload.zip")
+                logger.LogInformation("E2E delayed payload download started");
             await Task.Delay(req.DelayMs, ct);
+        }
 
         await using FileStream fs = File.OpenRead(filePath);
         await fs.CopyToAsync(HttpContext.Response.Body, ct);
+        if (req.Name == "updater_selfupdate.exe")
+            logger.LogInformation("E2E self-update fixture delivered");
     }
 }
 

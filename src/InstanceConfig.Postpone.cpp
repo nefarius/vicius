@@ -35,7 +35,9 @@ namespace
         return utf8;
     }
 
-    std::wstring NormalizeUpdaterPath(const std::filesystem::path& path)
+    // This is the persisted State\v1 identity algorithm. Changing its casing or
+    // path expansion would change existing hashes, including rollback-state keys.
+    std::wstring NormalizeUpdaterPathV1(const std::filesystem::path& path)
     {
         wchar_t full[MAX_PATH + 1] = {};
         const DWORD fullLen = GetFullPathNameW(path.c_str(), MAX_PATH + 1, full, nullptr);
@@ -114,17 +116,20 @@ namespace
         SYSTEMTIME current = {};
         GetSystemTime(&current);
 
-        FILETIME ftLhs = {}, ftRhs = {};
-        SystemTimeToFileTime(&current, &ftLhs);
-        SystemTimeToFileTime(&last, &ftRhs);
+        FILETIME currentTime = {}, lastTime = {};
+        if (!SystemTimeToFileTime(&current, &currentTime) || !SystemTimeToFileTime(&last, &lastTime))
+        {
+            return false;
+        }
 
-        const std::chrono::file_clock::duration dLhs{
-            (static_cast<int64_t>(ftLhs.dwHighDateTime) << 32) | ftLhs.dwLowDateTime};
-        const std::chrono::file_clock::duration dRhs{
-            (static_cast<int64_t>(ftRhs.dwHighDateTime) << 32) | ftRhs.dwLowDateTime};
-
-        const auto hours = std::chrono::duration_cast<std::chrono::hours>(dLhs - dRhs).count();
-        return hours < 24;
+        const auto ticks = [](const FILETIME& time) -> uint64_t
+        {
+            return (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+        };
+        const auto nowTicks = ticks(currentTime);
+        const auto lastTicks = ticks(lastTime);
+        constexpr uint64_t kPostponeWindowTicks = 24ULL * 60 * 60 * 10'000'000; // 100 ns units
+        return lastTicks <= nowTicks && nowTicks - lastTicks < kPostponeWindowTicks;
     }
 }
 
@@ -147,7 +152,7 @@ std::string models::InstanceConfig::GetStateIdentityHash() const
     }
     else
     {
-        typed = std::format("path:{}", WideToUtf8(NormalizeUpdaterPath(GetOriginalUpdaterPath())));
+        typed = std::format("path:{}", WideToUtf8(NormalizeUpdaterPathV1(GetOriginalUpdaterPath())));
     }
 
     SHA256 sha;
@@ -281,7 +286,7 @@ bool models::InstanceConfig::IsInPostponePeriod()
     auto tryKey = [](const std::wstring& subKey) -> std::optional<SYSTEMTIME>
     {
         winreg::RegKey key;
-        if (const winreg::RegResult result = key.TryOpen(HKEY_CURRENT_USER, subKey); !result)
+        if (const winreg::RegResult result = key.TryOpen(HKEY_CURRENT_USER, subKey, KEY_READ); !result)
         {
             return std::nullopt;
         }
@@ -295,7 +300,7 @@ bool models::InstanceConfig::IsInPostponePeriod()
 
     {
         winreg::RegKey rootKey;
-        if (const winreg::RegResult opened = rootKey.TryOpen(HKEY_CURRENT_USER, IsolatedRoot(*this)); opened)
+        if (const winreg::RegResult opened = rootKey.TryOpen(HKEY_CURRENT_USER, IsolatedRoot(*this), KEY_READ); opened)
         {
             if (const auto purged = rootKey.TryGetDwordValue(NV_POSTPONE_PURGED_VALUE_NAME);
                 purged.IsValid() && purged.GetValue() != 0)
@@ -359,7 +364,7 @@ std::expected<bool, std::string> models::InstanceConfig::AreUpdatesDisabled() co
         -> std::expected<std::optional<bool>, std::string>
     {
         winreg::RegKey key;
-        if (const winreg::RegResult result = key.TryOpen(HKEY_CURRENT_USER, subKey); !result)
+        if (const winreg::RegResult result = key.TryOpen(HKEY_CURRENT_USER, subKey, KEY_READ); !result)
         {
             if (IsMissingKey(result))
             {

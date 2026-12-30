@@ -58,15 +58,11 @@ std::expected<bool, std::string> models::InstanceConfig::IsProductInUse() const
     {
         for (const auto& tpl : cfg.executablePaths.value())
         {
-            try
-            {
-                renderedPaths.push_back(RenderInjaTemplate(tpl, {}));
-            }
-            catch (const std::exception& e)
-            {
-                spdlog::warn("IsProductInUse: failed to render executable path template '{}': {}", tpl, e.what());
-                renderedPaths.push_back(tpl); // fall back to literal path
-            }
+            auto rendered = RenderInjaTemplate(tpl, {});
+            if (!rendered)
+                return std::unexpected(rendered.error());
+            if (!rendered->empty())
+                renderedPaths.push_back(std::move(*rendered));
         }
     }
 

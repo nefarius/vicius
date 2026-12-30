@@ -4,34 +4,26 @@
 
 #pragma once
 
-#include <wintrust.h>
-#include <softpub.h>
-#include <imagehlp.h>
+#include <windows.h>
+#include <wincrypt.h>
 
-struct NSIGINFO
+#include <expected>
+#include <filesystem>
+#include <memory>
+
+namespace crypto
 {
-    LONG lValidationResult;
+    struct CertContextDeleter
+    {
+        void operator()(PCCERT_CONTEXT cert) const noexcept { CertFreeCertificateContext(cert); }
+    };
 
-    LPTSTR lpszPublisher;
-    LPTSTR lpszPublisherEmail;
-    LPTSTR lpszPublisherUrl;
-    LPTSTR lpszAuthority;
-    LPTSTR lpszFriendlyName;
-    LPTSTR lpszProgramName;
-    LPTSTR lpszPublisherLink;
-    LPTSTR lpszMoreInfoLink;
-    LPTSTR lpszSignature;
-    LPTSTR lpszSerial;
-    BOOL bHasSigTime;
-    SYSTEMTIME stSigTime;
-};
+    using UniqueCertContext = std::unique_ptr<const CERT_CONTEXT, CertContextDeleter>;
 
-VOID NCertFreeSigInfo(NSIGINFO* pSigInfo);
+    // On success owns the exact leaf certificate used by WinVerifyTrust.
+    // On failure returns a WinVerifyTrust status.
+    [[nodiscard]] std::expected<UniqueCertContext, LONG> VerifyAuthenticode(
+        const std::filesystem::path& path);
 
-BOOL NVerifyFileSignature(LPCTSTR lpszFileName, NSIGINFO* pSigInfo, HANDLE hHandle = INVALID_HANDLE_VALUE);
-
-BOOL NCertGetNameString(PCCERT_CONTEXT pCertContext, DWORD dwType,
-                        DWORD dwFlags, LPTSTR* lpszNameString);
-
-BOOL NCheckFileCertificates(HANDLE hFile,
-                            VOID (*pCallback)(PCCERT_CONTEXT, LPVOID), PVOID pParam);
+    [[nodiscard]] bool IsUnsignedAuthenticodeStatus(LONG status) noexcept;
+}

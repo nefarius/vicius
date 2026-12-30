@@ -100,6 +100,8 @@ function Start-E2EServer {
     $env:E2E_ARTIFACTS_DIR = $ArtifactsDir
     $env:ASPNETCORE_URLS   = 'http://localhost:5200'
     $env:ASPNETCORE_ENVIRONMENT = 'Development'
+    # The self-updater DLL logs to the debugger; observe its completed request on the server.
+    ${env:Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics} = 'Information'
     if ($MinisignSecKey)    { $env:E2E_MINISIGN_SECKEY   = $MinisignSecKey }
     if ($MinisignPassword)  { $env:E2E_MINISIGN_PASSWORD = $MinisignPassword }
 
@@ -209,6 +211,83 @@ function Stop-E2EServer([System.Diagnostics.Process] $job) {
     }
 }
 
+function Get-LongWindowsPath([string] $Path) {
+    $buffer = [System.Text.StringBuilder]::new(32768)
+    $length = [ViciusNativePath]::GetLongPathName($Path, $buffer, [uint32]$buffer.Capacity)
+    if ($length -eq 0 -or $length -ge $buffer.Capacity) {
+        throw "Could not resolve the Windows path: '$Path'."
+    }
+    return $buffer.ToString()
+}
+
+function Wait-ScenarioProcess {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [string] $Description,
+        [int] $TimeoutMs = 60000
+    )
+
+    if (-not $Process.WaitForExit($TimeoutMs)) {
+        try {
+            $Process.Kill($true)
+            [void]$Process.WaitForExit(5000)
+        } catch {
+            if (-not $Process.HasExited) { Write-Warning "Could not stop $Description`: $_" }
+        }
+        throw "$Description did not exit within ${TimeoutMs}ms."
+    }
+}
+
+function Assert-SelfUpdatePreserved {
+    param([string] $ExePath, [string] $OriginalHash, [string] $OriginalStreamHash)
+
+    $serverLog = Join-Path $LogDir 'server.stdout.txt'
+    $artifactResponse = 'E2E self-update fixture delivered'
+    $longExePath = Get-LongWindowsPath $ExePath
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    do {
+        # Match only rundll32 for this invocation, not other self-updates on the machine.
+        $hosts = @(Get-CimInstance Win32_Process -Filter "Name = 'rundll32.exe'" -OperationTimeoutSec 5 |
+            Where-Object {
+                $_.CommandLine -and (
+                    $_.CommandLine.Contains($ExePath, [StringComparison]::OrdinalIgnoreCase) -or
+                    $_.CommandLine.Contains($longExePath, [StringComparison]::OrdinalIgnoreCase)
+                )
+            })
+        if ($hosts.Count -eq 0 -and (Select-String -LiteralPath $serverLog -Pattern $artifactResponse -Quiet)) {
+            if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+                throw 'Self-update removed the original updater after downloading the unsigned fixture.'
+            }
+            if ((Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash -ne $OriginalHash) {
+                throw 'Self-update changed the original updater after downloading the unsigned fixture.'
+            }
+            # CI serves a copy of the same EXE bytes; replacing the installed file with
+            # those bytes would still lose the updater DLL attached by --install.
+            if ((Get-SelfUpdaterStreamHash $ExePath) -ne $OriginalStreamHash) {
+                throw 'Self-update changed the original updater DLL stream.'
+            }
+            Write-Host '  Self-update left the original updater unchanged.'
+            return
+        }
+        Start-Sleep -Milliseconds 200
+    } while ($timer.ElapsedMilliseconds -lt 45000)
+
+    foreach ($hostProcess in $hosts) {
+        Stop-Process -Id $hostProcess.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    $delivered = Select-String -LiteralPath $serverLog -Pattern $artifactResponse -Quiet
+    throw "Self-update did not fetch the unsigned fixture and finish within 45 seconds (fixture delivered: $delivered; active workers: $($hosts.Count))."
+}
+
+function Get-SelfUpdaterStreamHash([string] $ExePath) {
+    $stream = [System.IO.File]::OpenRead("${ExePath}:updater.dll")
+    try {
+        return (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Invoke-Scenario {
     param(
         [string]      $Name,
@@ -226,7 +305,7 @@ function Invoke-Scenario {
         [string[]]    $ExpectLogNotContains = @(),   # none of these substrings may appear in the log file
         [string[]]    $ExpectLogMatches     = @(),   # each regex must match the log file
         [string[]]    $ExtraArgs            = @(),   # additional CLI args appended verbatim (e.g. --strict-verification)
-        [switch]      $NoWait                         # start the updater and return immediately; caller must Complete-Scenario
+        [int]         $TimeoutMs            = 60000
     )
 
     Write-Header "Scenario: $Name (expect exit $ExpectedExit)"
@@ -245,8 +324,9 @@ function Invoke-Scenario {
     $logFile = Join-Path $LogDir "$Name.log"
 
     $result = $null
-    $deferCleanup = $false
+    $got = $null
     try {
+        Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
         if ($null -ne $PreScenario) {
             Write-Host "  Running pre-scenario hook..."
             & $PreScenario $exePath
@@ -259,7 +339,8 @@ function Invoke-Scenario {
                 -FilePath $exePath `
                 -ArgumentList '--install', '--no-autostart', '--no-scheduled-task',
                               '--log-to-file', $logFile, '--log-level', 'debug' `
-                -Wait -PassThru -NoNewWindow
+                -PassThru -NoNewWindow
+            Wait-ScenarioProcess $installProc "$Name install step" $TimeoutMs
             $installCode = $installProc.ExitCode
             Write-Host "  Install step exit code: $installCode"
             if ($installCode -ne 200) {
@@ -286,52 +367,22 @@ function Invoke-Scenario {
             if ($SkipSelfUpdate) { $args += '--skip-self-update' }
             if ($ExtraArgs.Count -gt 0) { $args += $ExtraArgs }
 
-            Write-Host "  Running: $ExeName $args"
-            if ($NoWait) {
-                $proc = Start-Process `
-                    -FilePath $exePath `
-                    -ArgumentList $args `
-                    -PassThru -NoNewWindow
-                $deferCleanup = $true
-                return @{
-                    Deferred             = $true
-                    Name                 = $Name
-                    ExpectedExit         = $ExpectedExit
-                    Proc                 = $proc
-                    WorkDir              = $workDir
-                    ExePath              = $exePath
-                    LogFile              = $logFile
-                    PostScenario         = $PostScenario
-                    ExpectLogContains    = $ExpectLogContains
-                    ExpectLogNotContains = $ExpectLogNotContains
-                    ExpectLogMatches     = $ExpectLogMatches
-                }
+            $originalHash = if ($Name -eq 'SelfUpdate') {
+                (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
             }
+            $originalStreamHash = if ($Name -eq 'SelfUpdate') {
+                Get-SelfUpdaterStreamHash $exePath
+            }
+            Write-Host "  Running: $ExeName $args"
             $proc = Start-Process `
                 -FilePath $exePath `
                 -ArgumentList $args `
-                -Wait -PassThru -NoNewWindow
+                -PassThru -NoNewWindow
+            Wait-ScenarioProcess $proc "$Name updater" $TimeoutMs
             $got = $proc.ExitCode
 
-            # ── For the SelfUpdate scenario: allow the self-updater DLL to finish ─
-            if ($Name -eq 'SelfUpdate') {
-                Write-Host "  Waiting for self-updater DLL to complete..."
-                $exeLeaf = [System.IO.Path]::GetFileName($exePath)
-                $deadline = (Get-Date).AddSeconds(15)
-                $seenHost = $false
-                do {
-                    $hosts = @(Get-CimInstance Win32_Process -Filter "Name = 'rundll32.exe'" -ErrorAction SilentlyContinue |
-                        Where-Object { $_.CommandLine -and ($_.CommandLine -like "*$exeLeaf*" -or $_.CommandLine -like '*PerformUpdate*') })
-                    if ($hosts.Count -gt 0) { $seenHost = $true }
-                    if ($seenHost -and $hosts.Count -eq 0) { break }
-                    Start-Sleep -Milliseconds 250
-                } while ((Get-Date) -lt $deadline)
-                # Verify the binary was restored by the DLL after Authenticode failure
-                if (-not (Test-Path $exePath)) {
-                    Write-Host "  WARN: binary not found after DLL run; backup restoration may have failed."
-                } else {
-                    Write-Host "  Binary present at $exePath (DLL restored it correctly)."
-                }
+            if ($Name -eq 'SelfUpdate' -and $got -eq 201) {
+                Assert-SelfUpdatePreserved -ExePath $exePath -OriginalHash $originalHash -OriginalStreamHash $originalStreamHash
             }
 
             # ── Log assertions ────────────────────────────────────────────────────
@@ -380,104 +431,7 @@ function Invoke-Scenario {
     }
     catch {
         Write-Host "  FAIL  $($_.Exception.Message)"
-        $result = @{ Name = $Name; Passed = $false; Expected = $ExpectedExit; Got = $null;
-                     LogFailures = @($_.Exception.Message) }
-    }
-    finally {
-        if (-not $deferCleanup) {
-            if ($null -ne $PostScenario) {
-                Write-Host "  Running post-scenario hook..."
-                try {
-                    & $PostScenario $exePath
-                }
-                catch {
-                    Write-Host "  FAIL  post-scenario: $($_.Exception.Message)"
-                    if ($null -eq $result) {
-                        $result = @{ Name = $Name; Passed = $false; Expected = $ExpectedExit; Got = $null; LogFailures = @() }
-                    }
-                    $result.Passed = $false
-                    $result.LogFailures += $_.Exception.Message
-                }
-            }
-            Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-
-    return $result
-}
-
-function Complete-Scenario {
-    param(
-        [Parameter(Mandatory)]
-        [hashtable] $Deferred
-    )
-
-    $Name                 = $Deferred.Name
-    $ExpectedExit         = $Deferred.ExpectedExit
-    $proc                 = $Deferred.Proc
-    $workDir              = $Deferred.WorkDir
-    $exePath              = $Deferred.ExePath
-    $logFile              = $Deferred.LogFile
-    $PostScenario         = $Deferred.PostScenario
-    $ExpectLogContains    = $Deferred.ExpectLogContains
-    $ExpectLogNotContains = $Deferred.ExpectLogNotContains
-    $ExpectLogMatches     = $Deferred.ExpectLogMatches
-
-    Write-Header "Scenario: $Name (collecting deferred result, expect exit $ExpectedExit)"
-
-    $result = $null
-    try {
-        if ($null -eq $proc) {
-            throw "Deferred scenario '$Name' has no process handle."
-        }
-        $proc.WaitForExit()
-        $got = $proc.ExitCode
-
-        $logPassed   = $true
-        $logFailures = @()
-        if ($ExpectLogContains.Count -gt 0 -or $ExpectLogNotContains.Count -gt 0 -or $ExpectLogMatches.Count -gt 0) {
-            $logContent = if (Test-Path $logFile) {
-                Get-Content $logFile -Raw -ErrorAction SilentlyContinue
-            } else { '' }
-            foreach ($substr in $ExpectLogContains) {
-                if ($logContent -notlike "*$substr*") {
-                    $logPassed = $false
-                    $logFailures += "Expected in log: '$substr'"
-                }
-            }
-            foreach ($substr in $ExpectLogNotContains) {
-                if ($logContent -like "*$substr*") {
-                    $logPassed = $false
-                    $logFailures += "NOT expected in log: '$substr'"
-                }
-            }
-            foreach ($pattern in $ExpectLogMatches) {
-                if ($logContent -notmatch $pattern) {
-                    $logPassed = $false
-                    $logFailures += "Expected log to match: '$pattern'"
-                }
-            }
-        }
-
-        $passed = ($got -eq $ExpectedExit) -and $logPassed
-        $status = if ($passed) { 'PASS' } else { 'FAIL' }
-        Write-Host "  $status  exit=$got  expected=$ExpectedExit"
-
-        if (-not $passed) {
-            Write-Host "  Log tail:"
-            if (Test-Path $logFile) {
-                Get-Content $logFile -Tail 30 | ForEach-Object { Write-Host "    $_" }
-            }
-            foreach ($msg in $logFailures) {
-                Write-Host "  LOG ASSERTION FAILED: $msg"
-            }
-        }
-
-        $result = @{ Name = $Name; Passed = $passed; Expected = $ExpectedExit; Got = $got; LogFailures = $logFailures }
-    }
-    catch {
-        Write-Host "  FAIL  $($_.Exception.Message)"
-        $result = @{ Name = $Name; Passed = $false; Expected = $ExpectedExit; Got = $null;
+        $result = @{ Name = $Name; Passed = $false; Expected = $ExpectedExit; Got = $got;
                      LogFailures = @($_.Exception.Message) }
     }
     finally {
@@ -633,13 +587,21 @@ public static class TempCopyInheritedLaunch {
     } | ConvertTo-Json -Depth 6
     Set-Content -Path (Join-Path $workDir "$([System.IO.Path]::GetFileNameWithoutExtension($exeName)).json") -Value $sidecar -Encoding utf8
 
-    $tempCopy = Join-Path $env:TEMP $exeName
+    $previousTemp = $env:TEMP
+    $previousTmp = $env:TMP
+    $tempRoot = Join-Path $workDir 'temp'
+    New-Item -ItemType Directory -Path $tempRoot | Out-Null
     $parentProc = $null
     $childProc = $null
+    $childImage = $null
     $victim = $null
     $autoAdvance = $Mode -in @('Background', 'Interactive')
 
     try {
+        # Phase 1 creates a private directory under the process temp root.
+        # Put it under our work directory so cleanup never touches other updates.
+        $env:TEMP = $tempRoot
+        $env:TMP = $tempRoot
         if ($autoAdvance) {
             $env:NV_E2E_AUTO_ADVANCE = '1'
         }
@@ -686,8 +648,8 @@ public static class TempCopyInheritedLaunch {
         $deadline = (Get-Date).AddSeconds(120)
         while ((Get-Date) -lt $deadline) {
             if (-not $childProc) {
-                $child = Get-CimInstance Win32_Process -Filter "Name = '$exeName'" |
-                    Where-Object { $_.ProcessId -ne $parentProc.Id -and $_.CommandLine -like '*--temporary*' } |
+                $child = Get-CimInstance Win32_Process -Filter "Name = '$exeName' AND ParentProcessId = $($parentProc.Id)" -OperationTimeoutSec 5 |
+                    Where-Object { $_.CommandLine -like '*--temporary*' } |
                     Select-Object -First 1
                 if ($null -ne $child) {
                     try {
@@ -695,9 +657,11 @@ public static class TempCopyInheritedLaunch {
                         # Open the process handle while it is still running. ExitCode stays empty
                         # if the handle is opened only after the process has already exited.
                         $null = $childProc.Handle
+                        $childImage = $child.ExecutablePath
                         Write-Host "  Temporary copy started (PID $($childProc.Id))"
                     }
                     catch {
+                        $childProc = $null
                         Write-Host "  Temporary copy PID $($child.ProcessId) exited before it could be tracked"
                     }
                 }
@@ -723,17 +687,18 @@ public static class TempCopyInheritedLaunch {
             throw 'Temporary copy did not start.'
         }
         if (-not $childProc.HasExited) {
-            if (-not $childProc.WaitForExit(30000)) {
-                Stop-Process -Id $childProc.Id -Force -ErrorAction SilentlyContinue
-                throw 'Temporary copy did not exit within 30 seconds after the parent handoff.'
-            }
+            throw 'Temporary copy did not exit within the 120-second scenario timeout.'
         }
 
-        [void]$parentProc.WaitForExit()
-        [void]$childProc.WaitForExit()
         $parentCode = $parentProc.ExitCode
         $childCode = $childProc.ExitCode
         $logFailures = @()
+        # Windows can provide TEMP as an 8.3 alias while CIM reports the long image path.
+        $longTempRoot = Get-LongWindowsPath $tempRoot
+        $expectedChildImage = Join-Path ([WildcardPattern]::Escape($longTempRoot)) "Vicius-updater-*\$exeName"
+        if ($childImage -notlike $expectedChildImage) {
+            $logFailures += "Temporary copy was not launched from a private scenario directory: '$childImage'"
+        }
         $logText = if (Test-Path $logPath) { Get-Content $logPath -Raw -ErrorAction SilentlyContinue } else { '' }
         if ([string]::IsNullOrEmpty($logText)) {
             $logFailures += "Missing handoff log at $logPath"
@@ -827,16 +792,19 @@ public static class TempCopyInheritedLaunch {
     }
     finally {
         Remove-Item Env:\NV_E2E_AUTO_ADVANCE -ErrorAction SilentlyContinue
+        $env:TEMP = $previousTemp
+        $env:TMP = $previousTmp
         if ($null -ne $childProc -and -not $childProc.HasExited) {
             Stop-Process -Id $childProc.Id -Force -ErrorAction SilentlyContinue
+            [void]$childProc.WaitForExit(5000)
         }
         if ($null -ne $parentProc -and -not $parentProc.HasExited) {
             Stop-Process -Id $parentProc.Id -Force -ErrorAction SilentlyContinue
+            [void]$parentProc.WaitForExit(5000)
         }
         if ($null -ne $victim -and -not $victim.HasExited) {
             Stop-Process -Id $victim.Id -Force -ErrorAction SilentlyContinue
         }
-        Remove-Item -Path $tempCopy -Force -ErrorAction SilentlyContinue
         Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
@@ -962,7 +930,8 @@ function Invoke-DuplicateInstanceScenario {
         $dupProc = Start-Process `
             -FilePath $exePath `
             -ArgumentList $dupArgs `
-            -Wait -PassThru -NoNewWindow
+            -PassThru -NoNewWindow
+        Wait-ScenarioProcess $dupProc 'Duplicate updater' 15000
         $got = $dupProc.ExitCode
 
         # Owner must still be holding the lock through the entire duplicate run.
@@ -1084,8 +1053,11 @@ function Invoke-SameNameIsolationScenario {
             '--force-local-version', '0.0.1', '--log-level', 'debug'
         )
 
-        $procA = Start-Process -FilePath $exeA -ArgumentList ($commonArgs + @('--log-to-file', $logA)) -Wait -PassThru -NoNewWindow
-        $procB = Start-Process -FilePath $exeB -ArgumentList ($commonArgs + @('--log-to-file', $logB)) -Wait -PassThru -NoNewWindow
+        Remove-Item -LiteralPath $logA, $logB -Force -ErrorAction SilentlyContinue
+        $procA = Start-Process -FilePath $exeA -ArgumentList ($commonArgs + @('--log-to-file', $logA)) -PassThru -NoNewWindow
+        Wait-ScenarioProcess $procA 'Same-name updater A'
+        $procB = Start-Process -FilePath $exeB -ArgumentList ($commonArgs + @('--log-to-file', $logB)) -PassThru -NoNewWindow
+        Wait-ScenarioProcess $procB 'Same-name updater B'
 
         $logFailures = @()
         $logAText = if (Test-Path $logA) { Get-Content $logA -Raw -ErrorAction SilentlyContinue } else { '' }
@@ -1151,6 +1123,7 @@ foreach ($p in @($MainBin, $SigBin, $ProdBin, $ArtifactsDir, $ServerDir)) {
 
 $serverJob = $null
 $results   = [System.Collections.Generic.List[hashtable]]::new()
+$previousHostingDiagnostics = ${env:Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics}
 
 try {
     # Payloads the MSI scenarios download. Generated here so no installer binary is committed.
@@ -1195,6 +1168,9 @@ try {
             LocalVersion   = '0.0.1'
             ExpectedExit   = 203
             SkipSelfUpdate = $true
+            # A normal operator-supplied header must survive the stricter parsing path.
+            ExtraArgs      = @('--add-header', 'E2E-Scenario=HappyZip')
+            ExpectLogNotContains = @('Ignoring --add-header argument')
             ExpectLogMatches = @('tempFile = .+\.zip')
         },
         @{
@@ -1419,7 +1395,7 @@ try {
             SourceBin      = $MainBin
             ExeName        = 'e2e_ChecksumMismatch_Updater.exe'
             LocalVersion   = '0.0.1'
-            ExpectedExit   = 116
+            ExpectedExit   = 115
             SkipSelfUpdate = $true
         },
         @{
@@ -1469,7 +1445,7 @@ try {
             SourceBin      = $SigBin
             ExeName        = 'e2eSig_TamperedManifest_Updater.exe'
             LocalVersion   = '0.0.1'
-            ExpectedExit   = 104
+            ExpectedExit   = 118
             SkipSelfUpdate = $true
         },
         @{
@@ -1530,12 +1506,12 @@ try {
         },
         @{
             # Server returns a tampered manifest body but signs the canonical body,
-            # so the client's Ed25519 verification fails → NV_E_SERVER_RESPONSE (104).
+            # so the client's Ed25519 verification fails → NV_E_MANIFEST_SIGNATURE_INVALID (118).
             Name           = 'DynamicTamperedManifest'
             SourceBin      = $SigBin
             ExeName        = 'e2eSigDyn_DynamicTamperedManifest_Updater.exe'
             LocalVersion   = '0.0.1'
-            ExpectedExit   = 104
+            ExpectedExit   = 118
             SkipSelfUpdate = $true
             SkipWhen       = (-not $MinisignSecKey -or -not $MinisignPassword)
         },
@@ -1670,34 +1646,34 @@ try {
             ExpectLogContains = @('Switching to mirror URL')
         },
         @{
-            # Manifest URL uses hostname 'localhostpinned' which does not resolve in system DNS.
-            # Sidecar pins localhostpinned:5200 -> 127.0.0.1 via network.pinnedHosts (CURLOPT_RESOLVE).
-            # Without the pin this would be a DNS failure (104); success (203) proves the pin fired.
-            Name              = 'PinnedHostResolve'
-            SourceBin         = $MainBin
-            ExeName           = 'e2e_PinnedHostResolve_Updater.exe'
-            LocalVersion      = '0.0.1'
-            ExpectedExit      = 203
-            SkipSelfUpdate    = $true
-            Sidecar           = @{
+            # A configured DNS pin does not make a non-loopback HTTP hostname eligible.
+            Name                 = 'PinnedHostHttpRejected'
+            SourceBin            = $MainBin
+            ExeName              = 'e2e_PinnedHostResolve_Updater.exe'
+            LocalVersion         = '0.0.1'
+            ExpectedExit         = 104
+            SkipSelfUpdate       = $true
+            TimeoutMs            = 15000
+            Sidecar              = @{
                 Name    = 'e2e_PinnedHostResolve_Updater.json'
                 Content = '{"instance":{"serverUrlTemplate":"http://localhostpinned:5200/api/e2e/HappyZip/updates.json","network":{"pinnedHosts":[{"host":"localhostpinned","port":5200,"address":"127.0.0.1"}]}}}'
             }
-            ExpectLogContains = @('Network config loaded:')
+            ExpectLogContains    = @('pinnedHosts=1', 'Failed to get server response')
+            ExpectLogNotContains = @('Requesting update info', 'retrying with DoH/pinned-IP recovery')
         },
         @{
-            # Negative control for PinnedHostResolve: same unresolvable URL but no pin in sidecar.
-            # Must fail with NV_E_SERVER_RESPONSE (104) because DNS cannot resolve localhostpinned.
-            Name            = 'PinnedHostResolveNegative'
-            SourceBin       = $MainBin
-            ExeName         = 'e2e_PinnedHostNeg_Updater.exe'
-            LocalVersion    = '0.0.1'
-            ExpectedExit    = 104
-            SkipSelfUpdate  = $true
-            Sidecar         = @{
-                Name    = 'e2e_PinnedHostNeg_Updater.json'
-                Content = '{"instance":{"serverUrlTemplate":"http://localhostpinned:5200/api/e2e/HappyZip/updates.json"}}'
+            # Loading a pins list must not interfere with a permitted literal-loopback request.
+            # The loopback transport deliberately does not exercise DNS pin resolution.
+            Name              = 'LoopbackWithPinnedHostConfigured'
+            SourceBin         = $MainBin
+            ExeName           = 'e2e_LoopbackWithPin_Updater.exe'
+            LocalVersion      = '0.0.1'
+            ExpectedExit      = 203
+            Sidecar           = @{
+                Name    = 'e2e_LoopbackWithPin_Updater.json'
+                Content = '{"instance":{"serverUrlTemplate":"http://127.0.0.1:5200/api/e2e/HappyZip/updates.json","network":{"pinnedHosts":[{"host":"localhost","port":5200,"address":"127.0.0.1"}]}}}'
             }
+            ExpectLogContains = @('pinnedHosts=1', 'Requesting update info from http://127.0.0.1:5200/')
         },
         @{
             # Sidecar sets network.proxyMode = "None" (direct connection, disables any inherited proxy).
@@ -1718,9 +1694,7 @@ try {
         # ── Download/URL boundary hardening scenarios ────────────────────────
 
         @{
-            # The download URL 302-redirects to the real artifact. CURLOPT_REDIR_PROTOCOLS_STR
-            # is restricted to https-only (RestrictRedirectProtocols), so libcurl must refuse
-            # to follow this plain-HTTP redirect target and the download must fail.
+            # The loopback HTTP transport cannot follow the artifact's plain-HTTP 302 target.
             Name              = 'RedirectDowngradeRejected'
             SourceBin         = $MainBin
             ExeName           = 'e2e_RedirectDowngrade_Updater.exe'
@@ -1750,30 +1724,6 @@ try {
             # The artifact URL has no extension, so the download must stay a .tmp name.
             ExpectLogMatches  = @('tempFile = .+\.tmp')
         },
-        @{
-            # Regression for exact (not substring) pinned-host matching: the manifest host
-            # merely *contains* the pinned host name as a substring
-            # ("localhostpinnedx.invalid" starts with the pinned "localhostpinned"). The old
-            # requestUrl.find(p.host) check would incorrectly treat this as a pin match and
-            # attempt a DoH/pinned-IP recovery retry; the fix requires an exact
-            # case-insensitive hostname match, so no recovery is attempted and the DNS
-            # failure surfaces immediately without a spurious external DoH lookup.
-            # Hostname uses the reserved .invalid TLD so it is guaranteed not to resolve
-            # via system DNS (RFC 6761), while still starting with "localhost..." so the
-            # debug-build loopback allowance in IsAllowedDownloadUrl lets the request
-            # through to the pin-matching code.
-            Name                 = 'PinnedHostSubstringNotMatched'
-            SourceBin            = $MainBin
-            ExeName              = 'e2e_PinnedHostSubstring_Updater.exe'
-            LocalVersion         = '0.0.1'
-            ExpectedExit         = 104  # NV_E_SERVER_RESPONSE
-            SkipSelfUpdate       = $true
-            Sidecar              = @{
-                Name    = 'e2e_PinnedHostSubstring_Updater.json'
-                Content = '{"instance":{"serverUrlTemplate":"http://localhostpinnedx.invalid:5200/api/e2e/HappyZip/updates.json","network":{"proxyMode":"None","pinnedHosts":[{"host":"localhostpinned","port":5200,"address":"127.0.0.1"}]}}}'
-            }
-            ExpectLogNotContains = @('retrying with DoH/pinned-IP recovery')
-        },
 
         # ── MSI payload launch ───────────────────────────────────────────────
         # The artifact route sends no Content-Disposition. The updater names the temp
@@ -1787,11 +1737,7 @@ try {
             LocalVersion         = '0.0.1'
             ExpectedExit         = 109  # NV_E_SETUP_FAILED
             SkipSelfUpdate       = $true
-            ExpectLogContains    = @(
-                'file is not a Windows Installer package',
-                '<!DOCTYPE'
-            )
-            ExpectLogNotContains = @('Launching Windows Installer:')
+            ExpectLogContains    = @('Silent update: setup failed: Refusing non-MSI payload: MsiVerifyPackage returned')
             ExpectLogMatches     = @('tempFile = .+\.msi')
         },
         @{
@@ -1801,8 +1747,7 @@ try {
             LocalVersion         = '0.0.1'
             ExpectedExit         = 109  # NV_E_SETUP_FAILED
             SkipSelfUpdate       = $true
-            ExpectLogContains    = @('compound-file header is not a Windows Installer package')
-            ExpectLogNotContains = @('Launching Windows Installer:')
+            ExpectLogContains    = @('Silent update: setup failed: Refusing non-MSI payload: MsiVerifyPackage returned')
             ExpectLogMatches     = @('tempFile = .+\.msi')
         },
         @{
@@ -1812,15 +1757,14 @@ try {
             LocalVersion      = '0.0.1'
             ExpectedExit      = 203
             SkipSelfUpdate    = $true
-            ExpectLogContains = @(
-                'Launching Windows Installer:',
-                'msiexec.exe /i'
-            )
+            TimeoutMs         = 120000
+            ExpectLogContains = @('Silent update: setup finished successfully; exitCode=0')
             ExpectLogMatches  = @('tempFile = .+\.msi')
             PostScenario      = {
                 $proc = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" `
                     -ArgumentList @('/x', '{7E2A9C4B-1D55-4E8F-9A31-6C0B5F2E8D17}', '/qn', '/norestart') `
-                    -Wait -PassThru
+                    -PassThru
+                Wait-ScenarioProcess $proc 'E2E MSI uninstall' 120000
                 # 1605 = ERROR_UNKNOWN_PRODUCT, which is fine when launch never installed it.
                 if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 1605) {
                     throw "Failed to remove the E2E MSI (msiexec /x exit $($proc.ExitCode))"
@@ -1829,17 +1773,6 @@ try {
             }
         }
     )
-
-    # These three negative-path scenarios spend most of their time in the
-    # updater's own retry/backoff sleeps. They use isolated temp dirs, unique
-    # log files, and no shared registry state, so they can overlap with the
-    # rest of the suite without changing C++ retry semantics.
-    $slowScenarioNames = @(
-        'RedirectDowngradeRejected',
-        'PinnedHostResolveNegative',
-        'PinnedHostSubstringNotMatched'
-    )
-    $deferredSlow = [System.Collections.Generic.List[hashtable]]::new()
 
     foreach ($s in $scenarios) {
         if ($s.ContainsKey('SkipWhen') -and $s.SkipWhen) {
@@ -1864,25 +1797,10 @@ try {
             ExpectLogNotContains = $s.ContainsKey('ExpectLogNotContains') ? $s.ExpectLogNotContains : @()
             ExpectLogMatches     = $s.ContainsKey('ExpectLogMatches')     ? $s.ExpectLogMatches     : @()
             ExtraArgs            = $s.ContainsKey('ExtraArgs')            ? $s.ExtraArgs            : @()
-        }
-
-        if ($slowScenarioNames -contains $s.Name) {
-            $invokeParams.NoWait = $true
-            $deferredSlow.Add((Invoke-Scenario @invokeParams))
-            continue
+            TimeoutMs            = $s.ContainsKey('TimeoutMs')            ? $s.TimeoutMs            : 60000
         }
 
         $results.Add((Invoke-Scenario @invokeParams))
-    }
-
-    foreach ($deferred in $deferredSlow) {
-        if ($deferred.ContainsKey('Deferred') -and $deferred.Deferred) {
-            $results.Add((Complete-Scenario -Deferred $deferred))
-        } else {
-            # Start failed before the process launched; Invoke-Scenario already
-            # returned a completed failure result.
-            $results.Add($deferred)
-        }
     }
 
     # Concurrency regression: second launch of the same executable must exit with
@@ -1893,24 +1811,37 @@ try {
         $results.Add((Invoke-TempCopyHandoffScenario -SourceBin $MainBin -Mode $mode))
     }
 
-    $notNeededTemp = Join-Path $env:TEMP 'e2e_TempCopyNotNeeded_Updater.exe'
-    $results.Add((Invoke-Scenario -Name 'TempCopyNotNeeded' `
-        -SourceBin $MainBin -ExeName 'e2e_TempCopyNotNeeded_Updater.exe' `
-        -LocalVersion '2.0.0' -ExpectedExit 202 -SkipSelfUpdate $true `
-        -Sidecar @{
-            Name    = 'e2e_TempCopyNotNeeded_Updater.json'
-            Content = '{"instance":{"serverUrlTemplate":"http://localhost:5200/api/e2e/UpToDate/updates.json","authority":"Local","stateId":"e2e-tempcopy-not-needed"},"shared":{"runAsTemporaryCopy":true}}'
-        } `
-        -PreScenario { Remove-Item -LiteralPath $notNeededTemp -Force -ErrorAction SilentlyContinue } `
-        -PostScenario { if (Test-Path -LiteralPath $notNeededTemp) { throw "Temporary copy was created at $notNeededTemp" } } `
-        -ExpectLogContains @('Installed software is up-to-date') `
-        -ExpectLogNotContains @('Waiting up to', 'Temporary copy')))
+    $notNeededTemp = Join-Path $env:TEMP "vicius-e2e-no-handoff-$(New-Guid)"
+    New-Item -ItemType Directory -Path $notNeededTemp | Out-Null
+    $previousTemp = $env:TEMP
+    $previousTmp = $env:TMP
+    try {
+        $env:TEMP = $notNeededTemp
+        $env:TMP = $notNeededTemp
+        $results.Add((Invoke-Scenario -Name 'TempCopyNotNeeded' `
+            -SourceBin $MainBin -ExeName 'e2e_TempCopyNotNeeded_Updater.exe' `
+            -LocalVersion '2.0.0' -ExpectedExit 202 -SkipSelfUpdate $true `
+            -Sidecar @{
+                Name    = 'e2e_TempCopyNotNeeded_Updater.json'
+                Content = '{"instance":{"serverUrlTemplate":"http://localhost:5200/api/e2e/UpToDate/updates.json","authority":"Local","stateId":"e2e-tempcopy-not-needed"},"shared":{"runAsTemporaryCopy":true}}'
+            } `
+            -PostScenario {
+                if (Get-ChildItem -LiteralPath $notNeededTemp -Directory -Filter 'Vicius-updater-*') {
+                    throw "Temporary updater directory was created under $notNeededTemp"
+                }
+            } `
+            -ExpectLogContains @('Installed software is up-to-date') `
+            -ExpectLogNotContains @('Waiting up to', 'Temporary copy')))
+    } finally {
+        $env:TEMP = $previousTemp
+        $env:TMP = $previousTmp
+        Remove-Item -LiteralPath $notNeededTemp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 
     $results.Add((Invoke-Scenario -Name 'TempCopyDirectLaunchRejected' `
         -SourceBin $MainBin -ExeName 'e2e_TempCopyDirect_Updater.exe' `
         -LocalVersion '0.0.1' -ExpectedExit 123 -SkipSelfUpdate $true `
         -ExtraArgs @('--temporary') `
-        -PreScenario { Remove-Item -LiteralPath (Join-Path $LogDir 'TempCopyDirectLaunchRejected.log') -Force -ErrorAction SilentlyContinue } `
         -ExpectLogContains @('Temporary copy is missing --temporary-ready-event') `
         -ExpectLogNotContains @('Requesting update info')))
 
@@ -1918,7 +1849,7 @@ try {
     # The manifest's launchArguments for ProcessArgsRoundTrip is a raw command-line
     # fragment with a quoted space, an embedded escaped quote, and a trailing escaped
     # backslash (see E2EProcessArgsRoundTripEndpoint). ExecuteSetup appends it verbatim
-    # after the quoted setup.exe path and launches it via a writable CreateProcessA
+    # after the quoted setup.exe path and launches it via a writable CreateProcessW
     # command-line buffer with an explicit lpApplicationName. The setup stub echoes its
     # received argv (post CreateProcess-splitting) to E2E_ARGS_LOG_FILE, which the
     # updater process propagates to it by simple environment inheritance. Regression
@@ -1935,8 +1866,9 @@ try {
         -PostScenario { Remove-Item Env:\E2E_ARGS_LOG_FILE -ErrorAction SilentlyContinue }
 
     $expectedArgs = @('arg with spaces', 'quote"inside', 'trailingback\')
-    $actualArgs   = if (Test-Path $processArgsLogFile) { @(Get-Content $processArgsLogFile) } else { @() }
-    if (@(Compare-Object $expectedArgs $actualArgs -SyncWindow 0).Count -ne 0) {
+    $actualArgs   = @(if (Test-Path $processArgsLogFile) { Get-Content $processArgsLogFile })
+    if ($expectedArgs.Count -ne $actualArgs.Count -or
+        @(Compare-Object $expectedArgs $actualArgs -SyncWindow 0 -CaseSensitive).Count -ne 0) {
         $processArgsResult.Passed = $false
         $processArgsResult.LogFailures += "argv round-trip mismatch: expected [$($expectedArgs -join '|')], got [$($actualArgs -join '|')]"
         Write-Host "  FAIL  ProcessArgsRoundTrip argv mismatch: expected [$($expectedArgs -join '|')], got [$($actualArgs -join '|')]"
@@ -1952,6 +1884,7 @@ try {
     Remove-Item Env:\ASPNETCORE_URLS         -ErrorAction SilentlyContinue
     Remove-Item Env:\E2E_MINISIGN_SECKEY     -ErrorAction SilentlyContinue
     Remove-Item Env:\E2E_MINISIGN_PASSWORD   -ErrorAction SilentlyContinue
+    ${env:Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics} = $previousHostingDiagnostics
 }
 
 # ---------------------------------------------------------------------------
@@ -1983,7 +1916,7 @@ Write-Host "  Passed: $passed   Failed: $failed   Skipped: $skipped"
 Write-Host ''
 
 if ($failed -gt 0) {
-    Write-Error "E2E suite FAILED: $failed scenario(s) did not match the expected exit code."
+    Write-Error "E2E suite FAILED: $failed scenario(s) did not meet their assertions."
     exit 1
 }
 

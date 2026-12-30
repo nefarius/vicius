@@ -37,9 +37,13 @@ namespace models
                                    {Authority::Remote, magic_enum::enum_name(Authority::Remote)},
                                  })
 
-    /**
-     * \brief Local configuration file model.
-     */
+    /** An updater failure, separate from an installer's own exit code. */
+    struct UpdaterFailure
+    {
+        int exitCode;
+        std::string message;
+    };
+
     /** Holds the outcome of a completed setup process. */
     struct SetupResult
     {
@@ -89,9 +93,9 @@ namespace models
         /** The download task */
         std::optional<std::shared_future<std::expected<int, std::string>>> downloadTask;
         /** The setup task */
-        std::optional<std::shared_future<std::expected<SetupResult, std::string>>> setupTask;
+        std::optional<std::shared_future<std::expected<SetupResult, UpdaterFailure>>> setupTask;
         /** The integrity-verification task */
-        std::optional<std::shared_future<std::expected<void, std::string>>> verifyTask;
+        std::optional<std::shared_future<std::expected<void, UpdaterFailure>>> verifyTask;
         /** Cooperative cancel for verifyTask; fresh source per VerifyReleaseIntegrityAsync launch */
         std::optional<std::stop_source> verifyStopSource;
         /** The selected release numeric ID */
@@ -111,8 +115,6 @@ namespace models
          * the child signals it after parent authentication and configuration loading, then closes it.
          */
         HANDLE temporaryReadyEvent{};
-        /** Log file inherited across the temporary-copy handoff, when --log-to-file was supplied. */
-        std::optional<std::string> logFilePath;
         /** True if NV_CLI_PARAM_FORCE_LOCAL_VERSION was specified, false if not */
         bool forceLocalVersion{false};
         /** Whether NV_CLI_PARAM_OVERRIDE_OK was supplied */
@@ -122,10 +124,8 @@ namespace models
         /** True if --strict-verification was passed or enabled via config */
         bool strictVerification{false};
 
-        /** WinTrust result for the updater exe itself (populated at startup) */
-        NSIGINFO appSigInfo{};
         /** Extended cert info for the updater exe (populated at startup when signed) */
-        crypto::SIGNATURE_INFORMATION appCertInfo{};
+        crypto::SignatureInformation appCertInfo{};
         /** True if the updater exe itself carries a valid Authenticode signature */
         bool isUpdaterSigned{false};
 
@@ -151,7 +151,7 @@ namespace models
          */
         [[nodiscard]] web::HttpGetOptions BuildBaseHttpOptions(const std::string& targetUrl) const;
 
-        std::expected<SetupResult, std::string> ExecuteSetup(const std::stop_token&);
+        std::expected<SetupResult, UpdaterFailure> ExecuteSetup(const std::stop_token&);
 
     public:
         static constexpr int MAX_TIMEOUT_SECS = 180; // 3 minutes
@@ -239,7 +239,7 @@ namespace models
             return true;
         }
 
-        std::filesystem::path GetLocalReleaseTempFilePath(const int releaseId = 0) const
+        std::filesystem::path GetLocalReleaseTempFilePath(const int releaseId) const
         {
             return remote.releases[ releaseId ].localTempFilePath;
         }
@@ -265,7 +265,7 @@ namespace models
          * \brief Requests the update configuration from the remote server.
          * \return True on success, false otherwise.
          */
-        [[nodiscard]] std::expected<void, std::string> RequestUpdateInfo();
+        [[nodiscard]] std::expected<void, UpdaterFailure> RequestUpdateInfo();
 
         /**
          * \brief Checks if a newer release than the local version is available.
@@ -331,7 +331,6 @@ namespace models
         * \param zip the zip file; the caller retains ownership.
         * \return Path of folder containing extracted zip file contents on success; unexpected error string on failure.
         */
-        [[nodiscard]] std::expected<std::filesystem::path, std::string> ExtractReleaseZip(zip_t* zip) const;
 
         /** Returned by GetReleaseDownloadStatus when a download task has been invoked. */
         struct DownloadStatus
@@ -437,6 +436,9 @@ namespace models
          * \return Empty on success (end this process if the case); unexpected error string on failure.
          */
         [[nodiscard]] std::expected<void, std::string> RunSelfUpdater() const;
+
+        // Recognize the private elevated entry point before normal configuration or UI initialization.
+        [[nodiscard]] static std::optional<int> TryRunSelfUpdaterBootstrap(HINSTANCE instance);
 
         /**
          * \brief Attempts to bing up the up-to-date dialog.
@@ -623,7 +625,7 @@ namespace models
          * When notifications are disabled the user can re-enable them. Otherwise the
          * dialog reports that checks are already enabled. Does not contact the server.
          */
-        [[nodiscard]] std::expected<void, std::string> ShowUserOptionsDialog();
+        [[nodiscard]] std::expected<void, UpdaterFailure> ShowUserOptionsDialog();
 
         /**
          * \brief Original updater path used for path-scoped state (parent path for
@@ -640,9 +642,9 @@ namespace models
          * \brief Uses the template engine to render a string consisting of inja syntax.
          * \param tpl The template string.
          * \param data The data to process in the template.
-         * \return The rendered string.
+         * \return The rendered string or a template error.
          */
-        std::string RenderInjaTemplate(const std::string& tpl, const json& data) const;
+        std::expected<std::string, std::string> RenderInjaTemplate(const std::string& tpl, const json& data) const;
 
         bool InvokeSetupAsync(const std::stop_token&);
 
@@ -662,7 +664,7 @@ namespace models
         {
             bool isRunning{};
             bool hasFinished{};
-            std::optional<std::expected<SetupResult, std::string>> result{};
+            std::optional<std::expected<SetupResult, UpdaterFailure>> result{};
         };
 
         /** \brief Polls the in-progress setup task.
@@ -702,26 +704,26 @@ namespace models
          * \brief Verifies the downloaded setup file integrity (checksum + Authenticode publisher pin).
          * \param stopToken Cooperative cancel observed between hash chunks (and before Authenticode).
          *                  Default (empty) token never stops — used by the synchronous silent-update path.
-         * \return Empty on success; unexpected error string on failure or cancellation.
+         * \return Empty on success; updater failure with an exit code and message otherwise.
          * \remarks Called between DownloadSucceeded and PrepareInstall in the UI state machine.
          *          Checksum: if present in the release it MUST match; absent = allowed in Relaxed, rejected in strict mode.
          *          Signature: governed by merged.signatureVerificationMode (WhenPresent / Required).
          */
-        [[nodiscard]] std::expected<void, std::string> VerifyReleaseIntegrity(std::stop_token stopToken = {});
+        [[nodiscard]] std::expected<void, UpdaterFailure> VerifyReleaseIntegrity(std::stop_token stopToken = {});
 
         /**
          * \brief Launches VerifyReleaseIntegrity on a background thread with a fresh stop_source.
-         * \return Empty on success; unexpected error string if one is already running or
+         * \return Empty on success; updater failure if one is already running or
          *         if the system cannot start the background thread (std::system_error).
          */
-        std::expected<void, std::string> VerifyReleaseIntegrityAsync();
+        std::expected<void, UpdaterFailure> VerifyReleaseIntegrityAsync();
 
         struct VerifyStatus
         {
             bool isVerifying{false};
             bool hasFinished{false};
             /** Populated only when hasFinished == true. */
-            std::optional<std::expected<void, std::string>> result;
+            std::optional<std::expected<void, UpdaterFailure>> result;
         };
 
         /**
@@ -751,9 +753,9 @@ namespace models
          * \param releaseSig Optional per-release certificate pin (overrides global strategy).
          * \param policy The comparison policy to apply.
          * \param strategy The pin strategy to use.
-         * \return Empty on success; unexpected error string on failure.
+         * \return Empty on success; updater failure with an exit code and message otherwise.
          */
-        [[nodiscard]] std::expected<void, std::string> VerifySetupSignature(
+        [[nodiscard]] std::expected<void, UpdaterFailure> VerifySetupSignature(
             const std::filesystem::path& filePath,
             const std::optional<models::SignatureConfig>& releaseSig,
             models::SignatureComparisonPolicy policy,
@@ -773,9 +775,10 @@ namespace models
         /**
          * \brief Reads and enforces the manifest version anti-rollback counter from the registry.
          * \param signedVersion The monotonic version from the verified manifest.
-         * \return True if the version is acceptable (>= stored), false if it is a rollback attempt.
+         * \return Empty on success; updater failure on downgrade or rollback-state error.
          */
-        [[nodiscard]] bool CheckAndUpdateManifestVersion(uint64_t signedVersion) const;
+        [[nodiscard]] std::expected<void, UpdaterFailure> CheckAndUpdateManifestVersion(
+            std::optional<uint64_t> signedVersion) const;
 #endif
     };
 
