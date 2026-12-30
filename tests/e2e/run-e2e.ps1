@@ -211,6 +211,15 @@ function Stop-E2EServer([System.Diagnostics.Process] $job) {
     }
 }
 
+function Get-LongWindowsPath([string] $Path) {
+    $buffer = [System.Text.StringBuilder]::new(32768)
+    $length = [ViciusNativePath]::GetLongPathName($Path, $buffer, [uint32]$buffer.Capacity)
+    if ($length -eq 0 -or $length -ge $buffer.Capacity) {
+        throw "Could not resolve the Windows path: '$Path'."
+    }
+    return $buffer.ToString()
+}
+
 function Wait-ScenarioProcess {
     param(
         [System.Diagnostics.Process] $Process,
@@ -234,11 +243,17 @@ function Assert-SelfUpdatePreserved {
 
     $serverLog = Join-Path $LogDir 'server.stdout.txt'
     $artifactResponse = 'E2E self-update fixture delivered'
+    $longExePath = Get-LongWindowsPath $ExePath
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     do {
         # Match only rundll32 for this invocation, not other self-updates on the machine.
         $hosts = @(Get-CimInstance Win32_Process -Filter "Name = 'rundll32.exe'" -OperationTimeoutSec 5 |
-            Where-Object { $_.CommandLine -and $_.CommandLine.Contains($ExePath, [StringComparison]::OrdinalIgnoreCase) })
+            Where-Object {
+                $_.CommandLine -and (
+                    $_.CommandLine.Contains($ExePath, [StringComparison]::OrdinalIgnoreCase) -or
+                    $_.CommandLine.Contains($longExePath, [StringComparison]::OrdinalIgnoreCase)
+                )
+            })
         if ($hosts.Count -eq 0 -and (Select-String -LiteralPath $serverLog -Pattern $artifactResponse -Quiet)) {
             if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
                 throw 'Self-update removed the original updater after downloading the unsigned fixture.'
@@ -679,12 +694,8 @@ public static class TempCopyInheritedLaunch {
         $childCode = $childProc.ExitCode
         $logFailures = @()
         # Windows can provide TEMP as an 8.3 alias while CIM reports the long image path.
-        $longTempRoot = [System.Text.StringBuilder]::new(32768)
-        $longLen = [ViciusNativePath]::GetLongPathName($tempRoot, $longTempRoot, [uint32]$longTempRoot.Capacity)
-        if ($longLen -eq 0 -or $longLen -ge $longTempRoot.Capacity) {
-            throw "Could not resolve the scenario temp directory: '$tempRoot'."
-        }
-        $expectedChildImage = Join-Path ([WildcardPattern]::Escape($longTempRoot.ToString())) "Vicius-updater-*\$exeName"
+        $longTempRoot = Get-LongWindowsPath $tempRoot
+        $expectedChildImage = Join-Path ([WildcardPattern]::Escape($longTempRoot)) "Vicius-updater-*\$exeName"
         if ($childImage -notlike $expectedChildImage) {
             $logFailures += "Temporary copy was not launched from a private scenario directory: '$childImage'"
         }

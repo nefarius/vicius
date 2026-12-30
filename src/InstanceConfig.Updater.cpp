@@ -317,6 +317,22 @@ namespace
                                                   const std::wstring& original, const std::wstring& arguments,
                                                   HANDLE adsGuard, std::vector<HANDLE> inherited)
     {
+        // rundll32 does not handle the extended-length spelling of a volume
+        // GUID path. Its Win32 device spelling names the same volume without
+        // falling back to a potentially remapped drive letter.
+        if (!module.starts_with(L"\\\\?\\Volume{"))
+            return std::unexpected("The updater DLL path is not volume-qualified");
+        auto workerModule = module;
+        workerModule[2] = L'.';
+        const UniqueHandle alias(CreateFileW(workerModule.c_str(), FILE_READ_ATTRIBUTES,
+                                             FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (!alias) return Error("Opening the updater DLL through its worker path");
+        const auto actualModule = VolumePath(alias.get());
+        if (!actualModule) return std::unexpected(actualModule.error());
+        if (*actualModule != module)
+            return std::unexpected("The updater worker path did not resolve to the guarded DLL");
+
         SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
         const UniqueHandle ready(CreateEventW(&inheritable, TRUE, FALSE, nullptr));
         if (!ready) return Error("Creating the updater readiness event");
@@ -347,7 +363,7 @@ namespace
         // The helper path, target and inherited capabilities are positional,
         // before any manifest-derived arguments. The DLL never accepts path or
         // handle overrides as options.
-        std::wstring command = QuoteWide(runDll) + L" " + QuoteWide(module) + L",PerformUpdate " +
+        std::wstring command = QuoteWide(runDll) + L" " + QuoteWide(workerModule) + L",PerformUpdate " +
             QuoteWide(original) + L" " + HandleArgument(parent.get()) + L" " + HandleArgument(ready.get()) + L" " +
             HandleArgument(proceed.get()) + L" " + HandleArgument(adsGuard) + arguments;
         const auto working = std::filesystem::path(runDll).parent_path();
