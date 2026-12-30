@@ -41,10 +41,10 @@ public bool SkipCheck { get; set; }
 
 ### <a id="properties-successcodes"/>**SuccessCodes**
 
-One or more exit codes that signify success.
+The exit codes that signify success. Defaults to `[0]`.
 
 ```csharp
-public List<Int32> SuccessCodes { get; }
+public List<Int32> SuccessCodes { get; set; }
 ```
 
 #### Property Value
