@@ -115,8 +115,6 @@ namespace models
          * the child signals it after parent authentication and configuration loading, then closes it.
          */
         HANDLE temporaryReadyEvent{};
-        /** Log file inherited across the temporary-copy handoff, when --log-to-file was supplied. */
-        std::optional<std::string> logFilePath;
         /** True if NV_CLI_PARAM_FORCE_LOCAL_VERSION was specified, false if not */
         bool forceLocalVersion{false};
         /** Whether NV_CLI_PARAM_OVERRIDE_OK was supplied */

@@ -6,10 +6,53 @@
 #include "Raii.h"
 
 #include <sddl.h>
+#include <spdlog/sinks/base_sink.h>
 
 namespace
 {
     constexpr DWORD kTemporaryReadyWaitMs = 30000;
+
+#if !defined(NV_FLAGS_NO_LOGGING)
+    class AppendLogSink final : public spdlog::sinks::base_sink<std::mutex>
+    {
+    public:
+        explicit AppendLogSink(winapi::UniqueHandle file) : file_(std::move(file)) {}
+
+    private:
+        void sink_it_(const spdlog::details::log_msg& message) override
+        {
+            spdlog::memory_buf_t line;
+            formatter_->format(message, line);
+            DWORD written = 0;
+            if (line.size() > MAXDWORD ||
+                !WriteFile(file_.get(), line.data(), static_cast<DWORD>(line.size()), &written, nullptr) ||
+                written != line.size())
+                spdlog::throw_spdlog_ex("Could not append to the updater log");
+        }
+
+        void flush_() override {} // WriteFile does not use a process-local stream buffer.
+
+        winapi::UniqueHandle file_;
+    };
+
+    std::expected<spdlog::sink_ptr, std::string> OpenLogSink(const std::string& filename, bool truncate)
+    {
+        const auto path = ConvertAnsiToWide(filename);
+        constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        if (truncate)
+        {
+            const winapi::UniqueHandle reset(CreateFileW(path.c_str(), GENERIC_WRITE, share, nullptr,
+                                                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (!reset) return std::unexpected(winapi::GetLastErrorStdStr());
+        }
+        // An append-only handle makes EOF selection part of each write. MSVC's
+        // CRT append mode seeks separately and can overwrite the other process.
+        winapi::UniqueHandle file(CreateFileW(path.c_str(), FILE_APPEND_DATA, share, nullptr, OPEN_ALWAYS,
+                                             FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!file) return std::unexpected(winapi::GetLastErrorStdStr());
+        return std::make_shared<AppendLogSink>(std::move(file));
+    }
+#endif
 
     std::string PathForLog(const std::filesystem::path& path)
     {
@@ -187,13 +230,18 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
         if (cmdl({NV_CLI_PARAM_LOG_TO_FILE}))
         {
             const auto logFilename = cmdl({NV_CLI_PARAM_LOG_TO_FILE}).str();
-            this->logFilePath = logFilename;
-            // A temporary child inherits the parent's log path. Append so its startup does not erase the parent log.
+            // A temporary child inherits the parent's log path and must not truncate it.
             const bool truncateLog = !cmdl[ {NV_CLI_TEMPORARY} ];
-            auto fileSink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(logFilename, truncateLog);
-            fileSink->set_level(logLevel.has_value() ? logLevel.value() : spdlog::level::info);
-
-            logger = std::make_shared<spdlog::logger>(spdlog::logger(NV_LOGGER_NAME, {debugSink, fileSink}));
+            if (auto fileSink = OpenLogSink(logFilename, truncateLog))
+            {
+                (*fileSink)->set_level(logLevel.value_or(spdlog::level::info));
+                logger = std::make_shared<spdlog::logger>(spdlog::logger(NV_LOGGER_NAME, {debugSink, *fileSink}));
+            }
+            else
+            {
+                logger = std::make_shared<spdlog::logger>(NV_LOGGER_NAME, debugSink);
+                logger->warn("Could not open updater log: {}", fileSink.error());
+            }
         }
         else
         {
@@ -1314,26 +1362,6 @@ std::expected<bool, std::string> models::InstanceConfig::TryRunTemporaryProcess(
     startup.StartupInfo.cb = sizeof(startup);
     startup.lpAttributeList = attributeList;
     PROCESS_INFORMATION process{};
-
-    // Switch the parent log to append mode before the child opens the same file.
-    // Otherwise the parent's existing write offset overwrites the child's prefix.
-    if (logFilePath.has_value())
-    {
-        auto logger = spdlog::default_logger();
-        logger->flush();
-        std::vector<spdlog::sink_ptr> sinks;
-        for (const auto& sink : logger->sinks())
-        {
-            if (!std::dynamic_pointer_cast<spdlog::sinks::basic_file_sink_mt>(sink))
-            {
-                sinks.push_back(sink);
-            }
-        }
-        auto appendSink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(*logFilePath, false);
-        appendSink->set_level(logger->level());
-        sinks.push_back(appendSink);
-        logger->sinks() = std::move(sinks);
-    }
 
     if (!CreateProcessW(temporaryUpdaterPath.c_str(),
                         commandLine.data(),
