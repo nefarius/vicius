@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Http.h"
+#include "HttpUrlPolicy.h"
 
 #include <charconv>
 #include <climits>
@@ -12,7 +13,8 @@
 namespace
 {
     using UniqueCurlSlist = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
-    using UniqueCurlUrl = std::unique_ptr<CURLU, decltype(&curl_url_cleanup)>;
+    using web::urlpolicy::ParseUrl;
+    using web::urlpolicy::UrlPart;
     using UniqueWinHttpHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
 
     struct ScopedWinHttpIeProxyConfig : WINHTTP_CURRENT_USER_IE_PROXY_CONFIG
@@ -53,44 +55,6 @@ namespace
         while (!value.empty() && isWhitespace(value.back())) value.remove_suffix(1);
         return value;
     }
-
-    UniqueCurlUrl ParseUrl(std::string_view url)
-    {
-        UniqueCurlUrl parsed(nullptr, curl_url_cleanup);
-        if (std::ranges::any_of(url, [](unsigned char ch) { return ch <= ' ' || ch == 0x7f || ch == '\\'; }))
-            return parsed;
-        const auto separator = url.find("://");
-        if (separator == std::string_view::npos || separator == 0 || separator + 3 == url.size() ||
-            url[separator + 3] == '/' || url[separator + 3] == '?' || url[separator + 3] == '#')
-            return parsed;
-
-        parsed.reset(curl_url());
-        if (parsed && curl_url_set(parsed.get(), CURLUPART_URL, std::string(url).c_str(),
-                                  CURLU_DISALLOW_USER) != CURLUE_OK)
-            parsed.reset();
-        return parsed;
-    }
-
-    std::string UrlPart(CURLU* url, CURLUPart part, unsigned int flags = 0)
-    {
-        char* value = nullptr;
-        const CURLUcode result = curl_url_get(url, part, &value, flags);
-        std::unique_ptr<char, decltype(&curl_free)> ownedValue(value, curl_free);
-        return result == CURLUE_OK ? std::string(ownedValue.get()) : std::string{};
-    }
-
-#if !defined(NDEBUG) || defined(NV_FLAGS_ALLOW_HTTP_DOWNLOAD)
-    bool IsExplicitLoopback(std::string_view url)
-    {
-        auto authority = url.substr(url.find("://") + 3);
-        authority = authority.substr(0, authority.find_first_of("/?#"));
-        // Check the literal host too: curl canonicalizes alternate IPv4 spellings.
-        const auto end = authority.starts_with('[') ? authority.find(']') + 1 : authority.find(':');
-        std::string host(authority.substr(0, end));
-        std::ranges::transform(host, host.begin(), LowerAscii);
-        return host == "localhost" || host == "127.0.0.1" || host == "[::1]";
-    }
-#endif
 
     std::wstring Utf8ToWide(const std::string& value)
     {
@@ -367,21 +331,17 @@ namespace web
 
     bool IsAllowedBrowserUrl(std::string_view url)
     {
-        return IsAllowedDownloadUrl(url);
+        return urlpolicy::AllowsBrowser(url);
     }
 
     bool IsAllowedDownloadUrl(std::string_view url, bool allowLoopbackHttp)
     {
-        const auto parsed = ParseUrl(url);
-        if (!parsed || UrlPart(parsed.get(), CURLUPART_HOST).empty()) return false;
-        const auto scheme = UrlPart(parsed.get(), CURLUPART_SCHEME);
-        if (scheme == "https") return true;
 #if !defined(NDEBUG) || defined(NV_FLAGS_ALLOW_HTTP_DOWNLOAD)
-        if (allowLoopbackHttp && scheme == "http" && IsExplicitLoopback(url)) return true;
+        return urlpolicy::AllowsDownload(url, allowLoopbackHttp);
 #else
         (void)allowLoopbackHttp;
+        return urlpolicy::AllowsDownload(url, false);
 #endif
-        return false;
     }
 
     std::string GetUrlHost(std::string_view url)
