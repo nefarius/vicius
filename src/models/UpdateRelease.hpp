@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include "CommonTypes.hpp"
 #include "SignatureValidation.hpp"
 #include "../ADL.hpp"
@@ -49,7 +51,7 @@ namespace models
         /** The checksum to compare against */
         std::string checksum;
         /** The checksum algorithm */
-        ChecksumAlgorithm checksumAlg;
+        ChecksumAlgorithm checksumAlg{ChecksumAlgorithm::Invalid};
     };
 
     NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ChecksumParameters, checksum, checksumAlg)
@@ -62,11 +64,13 @@ namespace models
         CreateIfAbsent,
         CreateOrReplace,
         DeleteIfPresent,
+        Invalid = -1,
     };
 
     using zefd = ZipExtractFileDisposition;
 
     NLOHMANN_JSON_SERIALIZE_ENUM(ZipExtractFileDisposition, {
+                                 {zefd::Invalid, nullptr},
                                  {zefd::CreateIfAbsent, magic_enum::enum_name(zefd::CreateIfAbsent)},
                                  {zefd::CreateOrReplace, magic_enum::enum_name(zefd::CreateOrReplace)},
                                  {zefd::DeleteIfPresent, magic_enum::enum_name(zefd::DeleteIfPresent)}
@@ -95,7 +99,7 @@ namespace models
          */
         std::optional<std::vector<std::string>> mirrorUrls;
         /** Size of the remote file in bytes */
-        std::optional<size_t> downloadSize;
+        std::optional<uint64_t> downloadSize;
         /** The launch arguments (CLI arguments) if any */
         std::optional<std::string> launchArguments;
         /** The exit code parameters */
@@ -118,7 +122,7 @@ namespace models
         /** The file hash to use in product detection */
         std::optional<ChecksumParameters> detectionChecksum;
         /** Size of the remote file in bytes */
-        std::optional<size_t> detectionSize;
+        std::optional<uint64_t> detectionSize;
         /** The version to use in product detection */
         std::optional<std::string> detectionVersion;
         /** How to handle files in a zip update, unless overriden */

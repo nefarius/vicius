@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
@@ -22,7 +24,7 @@ template <typename T> struct adl_serializer<std::optional<T>>
         }
     }
 
-    static void to_json(json& json, std::optional<T> t)
+    static void to_json(json& json, const std::optional<T>& t)
     {
         if (t)
         {

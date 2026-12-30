@@ -28,8 +28,9 @@ public sealed class DateTimeOffsetConverter : JsonConverter<DateTimeOffset>
     /// <inheritdoc />
     public override DateTimeOffset Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
+        string text = reader.GetString() ?? throw new JsonException("A timestamp cannot be null.");
         return DateTimeOffset.ParseExact(
-            reader.GetString()!,
+            text,
             _format,
             CultureInfo.InvariantCulture,
             DateTimeStyles.AssumeUniversal);

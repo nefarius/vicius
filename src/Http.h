@@ -33,7 +33,8 @@ namespace web
     {
         std::string userAgent;
         std::list<std::string> headers;
-        long timeoutSecs{0};
+        long timeoutSecs{0};      // Low-speed stall timeout.
+        long totalTimeoutSecs{0}; // Whole transfer, including redirects; zero means unlimited.
         long connectTimeoutSecs{60};
         long maxRedirects{5};
         size_t maxBodyBytes{8 * 1024 * 1024};

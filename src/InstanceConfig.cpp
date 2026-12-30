@@ -557,9 +557,10 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
             //
 
             serverUrlTemplate = data.value("/instance/serverUrlTemplate"_json_pointer, serverUrlTemplate);
-            if (data.contains("/instance/fallbackServerUrlTemplates"_json_pointer))
+            const auto fallbackUrlsKey = "/instance/fallbackServerUrlTemplates"_json_pointer;
+            if (data.contains(fallbackUrlsKey) && !data.at(fallbackUrlsKey).is_null())
             {
-                fallbackServerUrlTemplates = data.at("/instance/fallbackServerUrlTemplates"_json_pointer).get<std::vector<std::string>>();
+                fallbackServerUrlTemplates = data.at(fallbackUrlsKey).get<std::vector<std::string>>();
             }
             filenameRegex = data.value("/instance/filenameRegex"_json_pointer, filenameRegex);
             authority = data.value("/instance/authority"_json_pointer, authority);
@@ -582,17 +583,19 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
             }
 
             // CLI arg takes priority
-            if (channel.empty())
+            const auto channelKey = "/instance/channel"_json_pointer;
+            if (channel.empty() && data.contains(channelKey) && !data.at(channelKey).is_null())
             {
-                channel = data.value("/instance/channel"_json_pointer, channel);
+                channel = data.at(channelKey).get<std::string>();
             }
 
             // Network resilience settings
-            if (data.contains("/instance/network"_json_pointer))
+            const auto networkKey = "/instance/network"_json_pointer;
+            if (data.contains(networkKey) && !data.at(networkKey).is_null())
             {
                 try
                 {
-                    network = data.at("/instance/network"_json_pointer).get<NetworkConfig>();
+                    network = data.at(networkKey).get<NetworkConfig>();
                     spdlog::info("Network config loaded: proxyMode={}, dohUrl={}, pinnedHosts={}",
                                  magic_enum::enum_name(network->proxyMode),
                                  network->dohUrl.empty() ? "(none)" : network->dohUrl,
@@ -847,13 +850,14 @@ void models::InstanceConfig::ApplyCustomWindowIcon(HWND hWnd)
 
 std::expected<bool, std::string> models::InstanceConfig::IsInstalledVersionOutdated()
 {
-    if (remote.releases.empty())
+    const auto* selected = GetSelectedRelease();
+    if (!selected)
     {
-        spdlog::error("Server provided no releases, no data to compare to");
-        return std::unexpected("Server provided no releases, no data to compare to");
+        spdlog::error("No release selected, no data to compare to");
+        return std::unexpected("No release selected, no data to compare to");
     }
 
-    const auto& release = GetSelectedRelease();
+    const auto& release = *selected;
 
     switch (merged.detectionMethod)
     {

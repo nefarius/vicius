@@ -80,7 +80,7 @@ namespace models
      * \brief Per-deployment network resilience configuration, read from the
      * sidecar JSON under \c instance.network.
      *
-     * All fields are optional; sensible defaults are applied when absent.
+     * All fields are optional; defaults are applied when absent or null.
      */
     struct NetworkConfig
     {
@@ -123,6 +123,36 @@ namespace models
         std::vector<PinnedHost> pinnedHosts;
     };
 
-    NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
-        NetworkConfig, proxyMode, proxyUrl, dohUrl, ipFamily, pinnedHosts)
+    inline void to_json(json& j, const NetworkConfig& network)
+    {
+        j = json{
+            {"proxyMode", network.proxyMode},
+            {"proxyUrl", network.proxyUrl},
+            {"dohUrl", network.dohUrl},
+            {"ipFamily", network.ipFamily},
+            {"pinnedHosts", network.pinnedHosts}
+        };
+    }
+
+    inline void from_json(const json& j, NetworkConfig& network)
+    {
+        NetworkConfig parsed;
+        if (!j.is_null())
+        {
+            if (!j.is_object())
+                throw json::type_error::create(302, "NetworkConfig must be a JSON object", &j);
+
+            const auto read = [&j](const char* key, auto& field)
+            {
+                if (const auto it = j.find(key); it != j.end() && !it->is_null())
+                    it->get_to(field);
+            };
+            read("proxyMode", parsed.proxyMode);
+            read("proxyUrl", parsed.proxyUrl);
+            read("dohUrl", parsed.dohUrl);
+            read("ipFamily", parsed.ipFamily);
+            read("pinnedHosts", parsed.pinnedHosts);
+        }
+        network = std::move(parsed);
+    }
 }

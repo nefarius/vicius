@@ -2,7 +2,10 @@
 #include "Common.h"
 #include "Util.h"
 #include <imgui_internal.h>
+#include <shlobj.h>
 #include <wincodec.h>
+#include <memory>
+#include <utility>
 
 
 extern ImFont* G_Font_H1;
@@ -193,14 +196,14 @@ void ui::ApplyImGuiStyle(Theme theme, float scale)
  * \brief Loads fonts used in UI and Markdown widget.
  *
  * Font priority for body (regular):
- *   1. Segoe UI Variable Text  (Win11, C:\Windows\Fonts\SegoeUIVariable-Text.ttf)
+ *   1. Segoe UI Variable Text  (Win11, SegoeUIVariable-Text.ttf)
  *   2. Segoe UI                (Win10+, segoeui.ttf)
- *   3. Embedded Ruda Regular   (always available via resource)
+ *   3. Embedded Ruda Regular, then ImGui's built-in font
  *
  * Font priority for bold/headings:
  *   1. Segoe UI Variable Display (Win11, SegoeUIVariable-Display.ttf)
  *   2. Segoe UI Bold             (segoeuib.ttf)
- *   3. Embedded Ruda Bold
+ *   3. Embedded Ruda Bold, then ImGui's built-in font
  *
  * Icon (Fork Awesome) and Segoe UI Emoji glyphs are merged into every slot.
  * Safe to call multiple times (e.g. on WM_DPICHANGED).
@@ -212,68 +215,57 @@ void ui::LoadFonts(HINSTANCE hInstance, const float sizePixels, float scale)
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->Clear();
 
-    // -- Segoe UI Variable paths (Win11) --
-    const fs::path segoeVarText    = R"(C:\Windows\Fonts\SegoeUIVariable-Text.ttf)";
-    const fs::path segoeVarDisplay = R"(C:\Windows\Fonts\SegoeUIVariable-Display.ttf)";
-    // -- Classic Segoe UI paths (Win10+) --
-    const fs::path segoeRegular    = R"(C:\Windows\Fonts\segoeui.ttf)";
-    const fs::path segoeBold       = R"(C:\Windows\Fonts\segoeuib.ttf)";
-    // -- Emoji --
-    const fs::path emojiFontFile   = R"(C:\Windows\Fonts\seguiemj.ttf)";
+    PWSTR path = nullptr;
+    const HRESULT fontsResult = SHGetKnownFolderPath(FOLDERID_Fonts, KF_FLAG_DEFAULT, nullptr, &path);
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> knownFonts(path, CoTaskMemFree);
+    if (FAILED(fontsResult))
+        spdlog::warn("Could not locate Windows Fonts folder: {:#010x}", static_cast<unsigned>(fontsResult));
+    const auto findSystemFont = [&](const wchar_t* name) -> fs::path {
+        if (FAILED(fontsResult) || !knownFonts)
+            return {};
+        const auto candidate = fs::path(knownFonts.get()) / name;
+        std::error_code ec;
+        return fs::is_regular_file(candidate, ec) ? candidate : fs::path{};
+    };
 
-    // Determine which regular/bold system font to use (highest-priority available)
-    const bool hasSegoeVarText    = fs::is_regular_file(segoeVarText);
-    const bool hasSegoeVarDisplay = fs::is_regular_file(segoeVarDisplay);
-    const bool hasSegoeRegular    = fs::is_regular_file(segoeRegular);
-    const bool hasSegoeBold       = fs::is_regular_file(segoeBold);
+    auto regularFont = findSystemFont(L"SegoeUIVariable-Text.ttf");
+    if (regularFont.empty())
+        regularFont = findSystemFont(L"segoeui.ttf");
+    auto boldFont = findSystemFont(L"SegoeUIVariable-Display.ttf");
+    if (boldFont.empty())
+        boldFont = findSystemFont(L"segoeuib.ttf");
+    const auto emojiFontFile = findSystemFont(L"seguiemj.ttf");
 
-    const fs::path& regularFont = hasSegoeVarText    ? segoeVarText
-                                : hasSegoeRegular    ? segoeRegular
-                                : fs::path{};         // empty → fall back to embedded Ruda
-
-    const fs::path& boldFont    = hasSegoeVarDisplay ? segoeVarDisplay
-                                : hasSegoeBold       ? segoeBold
-                                : fs::path{};
-
-    spdlog::debug("LoadFonts: regular='{}' bold='{}'",
-        regularFont.string(), boldFont.string());
-
-    // Embedded Ruda resources (fallback, always present in the binary).
-    // These are compile-time resources — a null handle or zero size means the
-    // RC file was not compiled in, which is always a build defect.
-    const HRSRC ruda_bold_res = FindResource(hInstance, MAKEINTRESOURCE(IDR_FONT_RUDA_BOLD), RT_FONT);
-    _ASSERT(ruda_bold_res != nullptr);
-    const HGLOBAL ruda_bold_global = LoadResource(hInstance, ruda_bold_res);
-    _ASSERT(ruda_bold_global != nullptr);
-    const int    ruda_bold_size = static_cast<int>(SizeofResource(hInstance, ruda_bold_res));
-    _ASSERT(ruda_bold_size > 0);
-    const LPVOID ruda_bold_data = LockResource(ruda_bold_global);
-    _ASSERT(ruda_bold_data != nullptr);
-
-    const HRSRC ruda_regular_res = FindResource(hInstance, MAKEINTRESOURCE(IDR_FONT_RUDA_REGULAR), RT_FONT);
-    _ASSERT(ruda_regular_res != nullptr);
-    const HGLOBAL ruda_regular_global = LoadResource(hInstance, ruda_regular_res);
-    _ASSERT(ruda_regular_global != nullptr);
-    const int    ruda_regular_size = static_cast<int>(SizeofResource(hInstance, ruda_regular_res));
-    _ASSERT(ruda_regular_size > 0);
-    const LPVOID ruda_regular_data = LockResource(ruda_regular_global);
-    _ASSERT(ruda_regular_data != nullptr);
-
-    // Fork Awesome (always embedded)
-    const HRSRC fk_res = FindResource(hInstance, MAKEINTRESOURCE(IDR_FONT_FK), RT_FONT);
-    _ASSERT(fk_res != nullptr);
-    const HGLOBAL fk_global = LoadResource(hInstance, fk_res);
-    _ASSERT(fk_global != nullptr);
-    const int    fk_size = static_cast<int>(SizeofResource(hInstance, fk_res));
-    _ASSERT(fk_size > 0);
-    const LPVOID fk_data = LockResource(fk_global);
-    _ASSERT(fk_data != nullptr);
+    struct FontResource
+    {
+        void* data = nullptr;
+        int size = 0;
+    };
+    const auto loadEmbeddedFont = [&](int id) -> FontResource {
+        const HRSRC res = FindResourceW(hInstance, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(8)); // RT_FONT
+        if (res)
+        {
+            const DWORD size = SizeofResource(hInstance, res);
+            if (size > 100 && std::in_range<int>(size))
+                if (const HGLOBAL loaded = LoadResource(hInstance, res))
+                    if (void* data = LockResource(loaded))
+                        return {data, static_cast<int>(size)};
+        }
+        spdlog::warn("Embedded font resource {} is missing or unreadable", id);
+        return {};
+    };
+    const auto rudaBold = loadEmbeddedFont(IDR_FONT_RUDA_BOLD);
+    const auto rudaRegular = loadEmbeddedFont(IDR_FONT_RUDA_REGULAR);
+    const auto icons = loadEmbeddedFont(IDR_FONT_FK);
 
     // Shared font configs
     ImFontConfig base_cfg;
     base_cfg.FontDataOwnedByAtlas = false;
     base_cfg.OversampleH = 1;
     base_cfg.OversampleV = 1;
+    ImFontConfig file_cfg = base_cfg;
+    file_cfg.FontDataOwnedByAtlas = true;
+    file_cfg.Flags |= ImFontFlags_NoLoadError;
 
     static constexpr ImWchar fk_range[] = {ICON_MIN_FK, ICON_MAX_FK, 0};
     static ImWchar emj_range[] = {0x1, 0x1FFFF, 0};
@@ -285,18 +277,14 @@ void ui::LoadFonts(HINSTANCE hInstance, const float sizePixels, float scale)
     static ImFontConfig emj_cfg;
     emj_cfg.OversampleH = emj_cfg.OversampleV = 1;
     emj_cfg.MergeMode = true;
+    emj_cfg.Flags |= ImFontFlags_NoLoadError;
     emj_cfg.FontLoaderFlags |= ImGuiFreeTypeBuilderFlags_LoadColor;
 
     // Helper: add a regular or bold font slot at a given size multiplier.
     // Loads from a system file path when available, otherwise falls back to
     // embedded Ruda memory data. Merges Fork Awesome icons and (optionally) emoji.
-    // Returns the pointer of the *last* merged font added (the one ImGui uses for
-    // this slot after merging).
-    auto addFontSlot = [&](const fs::path& sysPath,
-                           LPVOID           rudaData,
-                           int              rudaSize,
-                           float            sizeMul,
-                           bool             isDefault) -> ImFont*
+    const auto addFontSlot = [&](const fs::path& sysPath, const FontResource& ruda,
+                                 float sizeMul) -> ImFont*
     {
         const float sz = scale * sizePixels * sizeMul;
         fk_cfg.GlyphMinAdvanceX = sz;
@@ -304,41 +292,48 @@ void ui::LoadFonts(HINSTANCE hInstance, const float sizePixels, float scale)
         ImFont* font = nullptr;
         if (!sysPath.empty())
         {
-            font = io.Fonts->AddFontFromFileTTF(sysPath.string().c_str(), sz, &base_cfg);
+            const auto utf8 = sysPath.u8string();
+            font = io.Fonts->AddFontFromFileTTF(reinterpret_cast<const char*>(utf8.c_str()), sz, &file_cfg);
+        }
+        if (!font && ruda.data)
+        {
+            font = io.Fonts->AddFontFromMemoryTTF(ruda.data, ruda.size, sz, &base_cfg);
         }
         if (!font)
         {
-            font = io.Fonts->AddFontFromMemoryTTF(rudaData, rudaSize, sz, &base_cfg);
+            ImFontConfig fallback;
+            fallback.SizePixels = sz;
+            font = io.Fonts->AddFontDefault(&fallback);
         }
 
         // Merge Fork Awesome icons
-        io.Fonts->AddFontFromMemoryTTF(fk_data, fk_size, sz, &fk_cfg, fk_range);
+        if (font && icons.data)
+            io.Fonts->AddFontFromMemoryTTF(icons.data, icons.size, sz, &fk_cfg, fk_range);
 
         // Merge color emoji (optional — file may not exist)
-        ImFont* last = font;
-        if (fs::is_regular_file(emojiFontFile))
+        if (font && !emojiFontFile.empty())
         {
-            last = io.Fonts->AddFontFromFileTTF(emojiFontFile.string().c_str(), sz, &emj_cfg, emj_range);
+            const auto utf8 = emojiFontFile.u8string();
+            io.Fonts->AddFontFromFileTTF(reinterpret_cast<const char*>(utf8.c_str()), sz, &emj_cfg, emj_range);
         }
 
-        (void)isDefault;
-        return last ? last : font;
+        return font;
     };
 
     // Default body font (regular, 1×)
-    G_Font_Default = addFontSlot(regularFont, ruda_regular_data, ruda_regular_size, 1.0f, true);
+    G_Font_Default = addFontSlot(regularFont, rudaRegular, 1.0f);
 
     // Bold font (1×)
-    G_Font_Bold = addFontSlot(boldFont, ruda_bold_data, ruda_bold_size, 1.0f, false);
+    G_Font_Bold = addFontSlot(boldFont, rudaBold, 1.0f);
 
     // Heading H3 = bold 1.0× (same size as body, but bold face)
-    G_Font_H3 = addFontSlot(boldFont, ruda_bold_data, ruda_bold_size, 1.0f, false);
+    G_Font_H3 = addFontSlot(boldFont, rudaBold, 1.0f);
 
     // Heading H2 = bold 1.2×
-    G_Font_H2 = addFontSlot(boldFont, ruda_bold_data, ruda_bold_size, 1.2f, false);
+    G_Font_H2 = addFontSlot(boldFont, rudaBold, 1.2f);
 
     // Heading H1 = bold 1.5×
-    G_Font_H1 = addFontSlot(boldFont, ruda_bold_data, ruda_bold_size, 1.5f, false);
+    G_Font_H1 = addFontSlot(boldFont, rudaBold, 1.5f);
 
     io.FontDefault = G_Font_Default;
 }
@@ -371,7 +366,7 @@ void ui::IndeterminateProgressBar(const ImVec2& size_arg)
     ItemSize(size);
     if (!ItemAdd(bb, 0)) return;
 
-    const float speed = g.FontSize * 0.05f;
+    constexpr float speed = 0.8f; // cycles per second, independent of DPI
     const float phase = ImFmod((float)g.Time * speed, 1.0f);
     const float width_normalized = 0.2f;
     float t0 = phase * (1.0f + width_normalized) - width_normalized;

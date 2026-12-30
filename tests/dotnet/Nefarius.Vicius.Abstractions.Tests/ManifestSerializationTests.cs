@@ -53,7 +53,8 @@ public sealed class ManifestSerializationTests
                     Summary = "Notes",
                     PublishedAt = publishedAt,
                     DownloadUrl = "https://example.test/setup.exe",
-                    DownloadSize = 42,
+                    DownloadSize = 4_294_967_296L,
+                    DetectionSize = 4_294_967_297L,
                     Checksum = new ChecksumParameters
                     {
                         Checksum = "abc",
@@ -75,14 +76,18 @@ public sealed class ManifestSerializationTests
         Assert.True(root["shared"]?["allowUserToDisableUpdates"]?.GetValue<bool>());
         Assert.Equal("2.0.0", root["releases"]?[0]?["version"]?.GetValue<string>());
         Assert.Equal("2024-06-01T12:00:00Z", root["releases"]?[0]?["publishedAt"]?.GetValue<string>());
+        Assert.Equal(4_294_967_296L, root["releases"]?[0]?["downloadSize"]?.GetValue<long>());
+        Assert.Equal(4_294_967_297L, root["releases"]?[0]?["detectionSize"]?.GetValue<long>());
         Assert.Equal("SHA256", root["releases"]?[0]?["checksum"]?["checksumAlg"]?.GetValue<string>());
         Assert.Equal("CreateOrReplace", root["releases"]?[0]?["zipExtractDefaultFileDisposition"]?.GetValue<string>());
         Assert.Null(root["releases"]?[0]?["mirrorUrls"]);
         Assert.Null(root["releases"]?[0]?["disabled"]);
     }
 
-    [Fact]
-    public void Representative_manifest_round_trips_through_the_server_serializer()
+    [Theory]
+    [InlineData("2.0.0", "1.5.0")]
+    [InlineData("2.0.0.17", "1.5.0.42")]
+    public void Representative_manifest_round_trips_through_the_server_serializer(string version, string detectionVersion)
     {
         UpdateResponse original = new()
         {
@@ -96,13 +101,14 @@ public sealed class ManifestSerializationTests
                 new UpdateRelease
                 {
                     Name = "Contoso 2.0.0",
-                    Version = Version.Parse("2.0.0"),
+                    Version = Version.Parse(version),
+                    DetectionVersion = Version.Parse(detectionVersion),
                     Summary = "Notes",
                     PublishedAt = new DateTimeOffset(2024, 6, 1, 12, 0, 0, TimeSpan.Zero),
                     DownloadUrl = "https://example.test/setup.exe",
                     ExitCode = new ExitCodeCheck
                     {
-                        SuccessCodes = { 0, 3010 },
+                        SuccessCodes = [0, 3010],
                         Messages = new Dictionary<string, ExitCodeMessage>
                         {
                             ["3010"] = new()
@@ -117,6 +123,9 @@ public sealed class ManifestSerializationTests
         };
 
         string json = JsonSerializer.Serialize(original, ManifestJson.Options);
+        JsonNode? releaseJson = JsonNode.Parse(json)?["releases"]?[0];
+        Assert.Equal(version, releaseJson?["version"]?.GetValue<string>());
+        Assert.Equal(detectionVersion, releaseJson?["detectionVersion"]?.GetValue<string>());
         UpdateResponse? roundTripped = JsonSerializer.Deserialize<UpdateResponse>(json, ManifestJson.Options);
 
         Assert.NotNull(roundTripped);
@@ -125,14 +134,15 @@ public sealed class ManifestSerializationTests
         FixedVersionConfig detection = Assert.IsType<FixedVersionConfig>(roundTripped.Shared?.Detection);
         Assert.Equal("0.0.1", detection.Version);
         UpdateRelease release = Assert.Single(roundTripped.Releases);
-        Assert.Equal(new Version(2, 0, 0), release.Version);
+        Assert.Equal(Version.Parse(version), release.Version);
+        Assert.Equal(Version.Parse(detectionVersion), release.DetectionVersion);
         Assert.Equal(new DateTimeOffset(2024, 6, 1, 12, 0, 0, TimeSpan.Zero), release.PublishedAt);
         Assert.Equal([0, 3010], release.ExitCode?.SuccessCodes);
         Assert.True(release.ExitCode?.Messages?["3010"].IsSuccess);
     }
 
     [Fact]
-    public void InstanceConfig_omits_null_stateId_and_round_trips_when_set()
+    public void InstanceConfig_omits_null_stateId_and_channel_and_round_trips_when_set()
     {
         InstanceConfig omitted = new()
         {
@@ -142,19 +152,24 @@ public sealed class ManifestSerializationTests
 
         JsonObject omittedRoot = JsonNode.Parse(JsonSerializer.Serialize(omitted, ManifestJson.Options))!.AsObject();
         Assert.False(omittedRoot.ContainsKey("stateId"));
+        Assert.False(omittedRoot.ContainsKey("channel"));
 
         InstanceConfig original = new()
         {
             ServerUrlTemplate = omitted.ServerUrlTemplate,
             FilenameRegex = omitted.FilenameRegex,
-            StateId = "hidhide"
+            StateId = "hidhide",
+            Channel = "beta"
         };
 
         string json = JsonSerializer.Serialize(original, ManifestJson.Options);
-        Assert.Equal("hidhide", JsonNode.Parse(json)!["stateId"]!.GetValue<string>());
+        JsonObject root = JsonNode.Parse(json)!.AsObject();
+        Assert.Equal("hidhide", root["stateId"]!.GetValue<string>());
+        Assert.Equal("beta", root["channel"]!.GetValue<string>());
 
         InstanceConfig? roundTripped = JsonSerializer.Deserialize<InstanceConfig>(json, ManifestJson.Options);
         Assert.Equal("hidhide", roundTripped?.StateId);
+        Assert.Equal("beta", roundTripped?.Channel);
     }
 
     [Fact]
@@ -230,5 +245,7 @@ public sealed class ManifestSerializationTests
 
         Assert.Equal($"\"{expected}\"", json);
         Assert.Equal(value, JsonSerializer.Deserialize(json, value.GetType(), ManifestJson.Options));
+        Assert.Equal(json, Newtonsoft.Json.JsonConvert.SerializeObject(value));
+        Assert.Equal(value, Newtonsoft.Json.JsonConvert.DeserializeObject(json, value.GetType()));
     }
 }

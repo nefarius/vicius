@@ -79,4 +79,9 @@ public sealed class InstanceConfig
     ///     When omitted, the client hashes the normalized original updater path.
     /// </remarks>
     public string? StateId { get; set; }
+
+    /// <summary>
+    ///     Optional update channel sent to the server. An explicit command-line channel takes precedence.
+    /// </summary>
+    public string? Channel { get; set; }
 }

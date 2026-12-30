@@ -137,10 +137,13 @@ void models::InstanceConfig::WaitForVerifyToFinish()
 
 std::expected<void, models::UpdaterFailure> models::InstanceConfig::VerifyReleaseIntegrity(std::stop_token stopToken)
 {
-    const auto& release = GetSelectedRelease();
-    const auto tempFile = GetLocalReleaseTempFilePath(GetSelectedReleaseId());
     if (stopToken.stop_requested())
         return VerificationFailure("Verification cancelled");
+    const auto* selected = GetSelectedRelease();
+    if (!selected || selected->localTempFilePath.empty())
+        return VerificationFailure("No downloaded release selected for verification");
+    const auto& release = *selected;
+    const auto& tempFile = release.localTempFilePath;
 
     if (release.checksum)
     {

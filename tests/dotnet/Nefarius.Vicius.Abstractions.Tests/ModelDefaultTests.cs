@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 using Nefarius.Vicius.Abstractions.Models;
 
 namespace Nefarius.Vicius.Abstractions.Tests;
@@ -16,14 +18,23 @@ public sealed class ModelDefaultTests
     }
 
     [Fact]
-    public void ExitCodeCheck_defaults_to_enforced_check_with_empty_success_codes()
+    public void ExitCodeCheck_defaults_to_enforced_check_with_zero_as_success()
     {
         ExitCodeCheck check = new();
 
         Assert.False(check.SkipCheck);
-        Assert.NotNull(check.SuccessCodes);
-        Assert.Empty(check.SuccessCodes);
+        Assert.Equal([0], check.SuccessCodes);
         Assert.Null(check.Messages);
+    }
+
+    [Theory]
+    [InlineData("{}", new[] { 0 })]
+    [InlineData("""{"successCodes":[]}""", new int[0])]
+    [InlineData("""{"successCodes":[3010]}""", new[] { 3010 })]
+    public void ExitCodeCheck_uses_default_only_when_success_codes_are_omitted(string json, int[] expected)
+    {
+        Assert.Equal(expected, JsonSerializer.Deserialize<ExitCodeCheck>(json, ManifestJson.Options)!.SuccessCodes);
+        Assert.Equal(expected, Newtonsoft.Json.JsonConvert.DeserializeObject<ExitCodeCheck>(json)!.SuccessCodes);
     }
 
     [Fact]
@@ -59,6 +70,7 @@ public sealed class ModelDefaultTests
         Assert.Null(config.Network);
         Assert.Null(config.FallbackServerUrlTemplates);
         Assert.Null(config.StateId);
+        Assert.Null(config.Channel);
     }
 
     [Fact]

@@ -53,10 +53,13 @@ public sealed class ExitCodeCheck
     public bool SkipCheck { get; set; } = false;
 
     /// <summary>
-    ///     One or more exit codes that signify success.
+    ///     The exit codes that signify success. Defaults to <c>[0]</c>.
     /// </summary>
     [Required]
-    public List<int> SuccessCodes { get; } = new();
+    [System.Text.Json.Serialization.JsonObjectCreationHandling(
+        System.Text.Json.Serialization.JsonObjectCreationHandling.Replace)]
+    [Newtonsoft.Json.JsonProperty(ObjectCreationHandling = Newtonsoft.Json.ObjectCreationHandling.Replace)]
+    public List<int> SuccessCodes { get; set; } = [0];
 
     /// <summary>
     ///     Optional per-exit-code UI messages, keyed by decimal exit code string (e.g. <c>"3010"</c>).
