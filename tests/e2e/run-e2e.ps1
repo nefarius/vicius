@@ -82,6 +82,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'E2EHelpers.ps1')
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -92,87 +93,6 @@ function Write-Header([string] $title) {
     Write-Host "`n$line"
     Write-Host "  $title"
     Write-Host $line
-}
-
-function Start-E2EServer {
-    Write-Host 'Starting example server...'
-    $env:VICIUS_E2E        = '1'
-    $env:E2E_ARTIFACTS_DIR = $ArtifactsDir
-    $env:ASPNETCORE_URLS   = 'http://localhost:5200'
-    $env:ASPNETCORE_ENVIRONMENT = 'Development'
-    # The self-updater DLL logs to the debugger; observe its completed request on the server.
-    ${env:Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics} = 'Information'
-    if ($MinisignSecKey)    { $env:E2E_MINISIGN_SECKEY   = $MinisignSecKey }
-    if ($MinisignPassword)  { $env:E2E_MINISIGN_PASSWORD = $MinisignPassword }
-
-    # Run the pre-built server DLL directly; avoids 'dotnet run' profile
-    # ambiguity and works reliably with -RedirectStandard* on PS 7.
-    $serverDll = Join-Path $ServerDir 'bin' 'Release' 'net10.0' 'server.dll'
-
-    $job = Start-Process `
-        -FilePath 'dotnet' `
-        -ArgumentList $serverDll `
-        -PassThru `
-        -NoNewWindow `
-        -RedirectStandardOutput (Join-Path $LogDir 'server.stdout.txt') `
-        -RedirectStandardError  (Join-Path $LogDir 'server.stderr.txt')
-
-    # Wait for the readiness probe (GET api/vicius/master/schema.json → 200)
-    $readyUrl = 'http://localhost:5200/api/vicius/master/schema.json'
-    $deadline = (Get-Date).AddSeconds(60)
-    $ready = $false
-    Write-Host "  Waiting for server readiness at $readyUrl ..."
-    while ((Get-Date) -lt $deadline) {
-        if ($job.HasExited) {
-            $stderr = Get-Content (Join-Path $LogDir 'server.stderr.txt') -Raw -ErrorAction SilentlyContinue
-            throw "Example server exited unexpectedly (exit code $($job.ExitCode)).`nRecent stderr:`n$stderr"
-        }
-        try {
-            $r = Invoke-WebRequest -Uri $readyUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
-            if ($r.StatusCode -eq 200) { $ready = $true; break }
-        } catch { }
-        Start-Sleep -Milliseconds 100
-    }
-
-    if (-not $ready) {
-        Stop-Process -Id $job.Id -Force -ErrorAction SilentlyContinue
-        throw 'Example server did not become ready within 60 seconds.'
-    }
-
-    Write-Host "  Server is ready (PID $($job.Id))."
-    return $job
-}
-
-function Get-ViciusStateIdentityHash {
-    param(
-        [string] $ExePath = '',
-        [string] $StateId = ''
-    )
-
-    if ($StateId) {
-        $typed = "id:$StateId"
-    } else {
-        $fullName = [System.IO.Path]::GetFullPath($ExePath)
-        $fullBuf = New-Object System.Text.StringBuilder 520
-        [void][ViciusNativePath]::GetFullPathName($fullName, [uint32]$fullBuf.Capacity, $fullBuf, [IntPtr]::Zero)
-        $full = if ($fullBuf.Length -gt 0) { $fullBuf.ToString() } else { $fullName }
-
-        $longBuf = New-Object System.Text.StringBuilder 520
-        $longLen = [ViciusNativePath]::GetLongPathName($full, $longBuf, [uint32]$longBuf.Capacity)
-        $normalized = if ($longLen -gt 0) { $longBuf.ToString() } else { $full }
-        $typed = 'path:' + $normalized.ToLowerInvariant()
-    }
-
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($typed)) | ForEach-Object { $_.ToString('x2') }) -join ''
-    } finally {
-        $sha.Dispose()
-    }
-}
-
-function Get-ViciusIsolatedStateKey([string] $Hash) {
-    return "HKCU:\SOFTWARE\Nefarius Software Solutions e.U.\Vicius\State\v1\$Hash"
 }
 
 function New-SystemTimeBytes([datetime] $Utc) {
@@ -187,37 +107,6 @@ function New-SystemTimeBytes([datetime] $Utc) {
     [Buffer]::BlockCopy([BitConverter]::GetBytes([uint16]$d.Second), 0, $bytes, 12, 2)
     [Buffer]::BlockCopy([BitConverter]::GetBytes([uint16]$d.Millisecond), 0, $bytes, 14, 2)
     return ,$bytes
-}
-
-if (-not ([System.Management.Automation.PSTypeName]'ViciusNativePath').Type) {
-    Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class ViciusNativePath {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern uint GetFullPathName(string lpFileName, uint nBufferLength, StringBuilder lpBuffer, IntPtr lpFilePart);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern uint GetLongPathName(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
-}
-"@
-}
-
-function Stop-E2EServer([System.Diagnostics.Process] $job) {
-    if ($job -and -not $job.HasExited) {
-        Write-Host 'Stopping example server...'
-        Stop-Process -Id $job.Id -Force -ErrorAction SilentlyContinue
-        $job.WaitForExit(5000) | Out-Null
-    }
-}
-
-function Get-LongWindowsPath([string] $Path) {
-    $buffer = [System.Text.StringBuilder]::new(32768)
-    $length = [ViciusNativePath]::GetLongPathName($Path, $buffer, [uint32]$buffer.Capacity)
-    if ($length -eq 0 -or $length -ge $buffer.Capacity) {
-        throw "Could not resolve the Windows path: '$Path'."
-    }
-    return $buffer.ToString()
 }
 
 function Wait-ScenarioProcess {
@@ -239,7 +128,7 @@ function Wait-ScenarioProcess {
 }
 
 function Assert-SelfUpdatePreserved {
-    param([string] $ExePath, [string] $OriginalHash, [string] $OriginalStreamHash)
+    param([string] $ExePath, [string] $OriginalHash, [string] $OriginalStreamHash, [int] $TimeoutMs)
 
     $serverLog = Join-Path $LogDir 'server.stdout.txt'
     $artifactResponse = 'E2E self-update fixture delivered'
@@ -255,6 +144,13 @@ function Assert-SelfUpdatePreserved {
                 )
             })
         if ($hosts.Count -eq 0 -and (Select-String -LiteralPath $serverLog -Pattern $artifactResponse -Quiet)) {
+            $stageDirs = Get-ChildItem -LiteralPath (Split-Path -Parent $ExePath) -Directory -Force -Filter '.vicius-update-*'
+            foreach ($stage in $stageDirs) {
+                $backup = Join-Path $stage.FullName 'backup.exe'
+                if (Test-Path -LiteralPath $backup) {
+                    throw "Self-update left an unrestored backup at '$backup'."
+                }
+            }
             if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
                 throw 'Self-update removed the original updater after downloading the unsigned fixture.'
             }
@@ -270,13 +166,13 @@ function Assert-SelfUpdatePreserved {
             return
         }
         Start-Sleep -Milliseconds 200
-    } while ($timer.ElapsedMilliseconds -lt 45000)
+    } while ($timer.ElapsedMilliseconds -lt $TimeoutMs)
 
     foreach ($hostProcess in $hosts) {
         Stop-Process -Id $hostProcess.ProcessId -Force -ErrorAction SilentlyContinue
     }
     $delivered = Select-String -LiteralPath $serverLog -Pattern $artifactResponse -Quiet
-    throw "Self-update did not fetch the unsigned fixture and finish within 45 seconds (fixture delivered: $delivered; active workers: $($hosts.Count))."
+    throw "Self-update did not fetch the unsigned fixture and finish within ${TimeoutMs}ms (fixture delivered: $delivered; active workers: $($hosts.Count))."
 }
 
 function Get-SelfUpdaterStreamHash([string] $ExePath) {
@@ -304,28 +200,30 @@ function Invoke-Scenario {
         [string[]]    $ExpectLogContains    = @(),   # each substring must appear in the log file
         [string[]]    $ExpectLogNotContains = @(),   # none of these substrings may appear in the log file
         [string[]]    $ExpectLogMatches     = @(),   # each regex must match the log file
-        [string[]]    $ExtraArgs            = @(),   # additional CLI args appended verbatim (e.g. --strict-verification)
+        [string[]]    $ExtraArgs            = @(),   # additional CLI tokens (e.g. --strict-verification)
+        [hashtable]   $ExtraEnv             = @(),
         [int]         $TimeoutMs            = 60000
     )
 
     Write-Header "Scenario: $Name (expect exit $ExpectedExit)"
 
-    $workDir = Join-Path $env:TEMP "vicius-e2e-$Name-$(New-Guid)"
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $workDir = Join-Path $env:TEMP "vicius E2E $Name $(New-Guid)"
     New-Item -ItemType Directory -Path $workDir | Out-Null
 
     $exePath = Join-Path $workDir $ExeName
-    Copy-Item -Path $SourceBin -Destination $exePath
-
-    if ($null -ne $Sidecar) {
-        $sidecarPath = Join-Path $workDir $Sidecar.Name
-        $Sidecar.Content | Set-Content -Path $sidecarPath -Encoding utf8
-    }
-
     $logFile = Join-Path $LogDir "$Name.log"
 
     $result = $null
     $got = $null
+    $stateHash = $null
     try {
+        Copy-Item -LiteralPath $SourceBin -Destination $exePath
+        $stateHash = Get-ViciusStateIdentityHash -ExePath $exePath
+        if ($null -ne $Sidecar) {
+            $sidecarPath = Join-Path $workDir $Sidecar.Name
+            $Sidecar.Content | Set-Content -LiteralPath $sidecarPath -Encoding utf8
+        }
         Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
         if ($null -ne $PreScenario) {
             Write-Host "  Running pre-scenario hook..."
@@ -335,12 +233,12 @@ function Invoke-Scenario {
         # ── Optional install step (extracts DLL to Alternate Data Stream) ────
         if ($NeedsInstall) {
             Write-Host "  Running --install step..."
-            $installProc = Start-Process `
+            $remaining = Get-E2ERemainingMs $timer $TimeoutMs $Name
+            $installProc = Start-E2EChild `
                 -FilePath $exePath `
                 -ArgumentList '--install', '--no-autostart', '--no-scheduled-task',
-                              '--log-to-file', $logFile, '--log-level', 'debug' `
-                -PassThru -NoNewWindow
-            Wait-ScenarioProcess $installProc "$Name install step" $TimeoutMs
+                              '--log-to-file', $logFile, '--log-level', 'debug'
+            Wait-ScenarioProcess $installProc "$Name install step" $remaining
             $installCode = $installProc.ExitCode
             Write-Host "  Install step exit code: $installCode"
             if ($installCode -ne 200) {
@@ -373,16 +271,18 @@ function Invoke-Scenario {
             $originalStreamHash = if ($Name -eq 'SelfUpdate') {
                 Get-SelfUpdaterStreamHash $exePath
             }
+            $remaining = Get-E2ERemainingMs $timer $TimeoutMs $Name
             Write-Host "  Running: $ExeName $args"
-            $proc = Start-Process `
+            $proc = Start-E2EChild `
                 -FilePath $exePath `
                 -ArgumentList $args `
-                -PassThru -NoNewWindow
-            Wait-ScenarioProcess $proc "$Name updater" $TimeoutMs
+                -Environment $ExtraEnv
+            Wait-ScenarioProcess $proc "$Name updater" $remaining
             $got = $proc.ExitCode
 
             if ($Name -eq 'SelfUpdate' -and $got -eq 201) {
-                Assert-SelfUpdatePreserved -ExePath $exePath -OriginalHash $originalHash -OriginalStreamHash $originalStreamHash
+                Assert-SelfUpdatePreserved -ExePath $exePath -OriginalHash $originalHash -OriginalStreamHash $originalStreamHash `
+                    -TimeoutMs (Get-E2ERemainingMs $timer $TimeoutMs $Name)
             }
 
             # ── Log assertions ────────────────────────────────────────────────────
@@ -449,7 +349,15 @@ function Invoke-Scenario {
                 $result.LogFailures += $_.Exception.Message
             }
         }
-        Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        try {
+            if ($stateHash) { Remove-E2EIsolatedState $stateHash }
+        } finally {
+            if ($Name -eq 'SelfUpdate' -and -not $result.Passed) {
+                Write-Warning "Preserving the failed self-update workspace at '$workDir'."
+            } else {
+                Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
 
     return $result
@@ -574,11 +482,12 @@ public static class TempCopyInheritedLaunch {
     Remove-Item -Path $logPath -Force -ErrorAction SilentlyContinue
 
     $feedUrl = 'http://localhost:5200/api/e2e/HappyExe/updates.json'
+    $stateId = "e2e-tempcopy-$($Mode.ToLowerInvariant())-$(New-Guid)"
     $sidecar = @{
         instance = @{
             serverUrlTemplate = $feedUrl
             authority         = 'Local'
-            stateId           = "e2e-tempcopy-$($Mode.ToLowerInvariant())"
+            stateId           = $stateId
         }
         shared = @{
             runAsTemporaryCopy = $true
@@ -589,6 +498,7 @@ public static class TempCopyInheritedLaunch {
 
     $previousTemp = $env:TEMP
     $previousTmp = $env:TMP
+    $previousAutoAdvance = $env:NV_E2E_AUTO_ADVANCE
     $tempRoot = Join-Path $workDir 'temp'
     New-Item -ItemType Directory -Path $tempRoot | Out-Null
     $parentProc = $null
@@ -627,13 +537,8 @@ public static class TempCopyInheritedLaunch {
             $victim = Start-Process -FilePath "$env:SystemRoot\System32\ping.exe" `
                 -ArgumentList '-n', '180', '127.0.0.1' -WindowStyle Hidden -PassThru
             $handle = [TempCopyInheritedLaunch]::OpenInheritableTerminateHandle([uint32]$victim.Id)
-            $quoted = {
-                param([string] $Value)
-                if ($Value -match '[\s"]') { return '"' + ($Value -replace '"', '\"') + '"' }
-                return $Value
-            }
-            $commandLine = (& $quoted $exePath) + ' ' + (($parentArgs | ForEach-Object { & $quoted $_ }) -join ' ') +
-                " --terminate-process-before-update $handle"
+            $commandLine = ConvertTo-E2ECommandLine (@($exePath) + $parentArgs +
+                @('--terminate-process-before-update', "$handle"))
             Write-Host "  Starting parent with inherited terminate handle: $commandLine"
             $parentPid = [TempCopyInheritedLaunch]::StartInherited($exePath, $commandLine, [int64]$handle)
             $parentProc = Get-Process -Id $parentPid -ErrorAction Stop
@@ -641,7 +546,7 @@ public static class TempCopyInheritedLaunch {
         }
         else {
             Write-Host "  Starting parent: $exeName $($parentArgs -join ' ')"
-            $parentProc = Start-Process -FilePath $exePath -ArgumentList $parentArgs -PassThru -NoNewWindow
+            $parentProc = Start-E2EChild -FilePath $exePath -ArgumentList $parentArgs
             $null = $parentProc.Handle
         }
 
@@ -791,7 +696,7 @@ public static class TempCopyInheritedLaunch {
         }
     }
     finally {
-        Remove-Item Env:\NV_E2E_AUTO_ADVANCE -ErrorAction SilentlyContinue
+        $env:NV_E2E_AUTO_ADVANCE = $previousAutoAdvance
         $env:TEMP = $previousTemp
         $env:TMP = $previousTmp
         if ($null -ne $childProc -and -not $childProc.HasExited) {
@@ -805,7 +710,11 @@ public static class TempCopyInheritedLaunch {
         if ($null -ne $victim -and -not $victim.HasExited) {
             Stop-Process -Id $victim.Id -Force -ErrorAction SilentlyContinue
         }
-        Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        try {
+            Remove-E2EIsolatedState (Get-ViciusStateIdentityHash -StateId $stateId)
+        } finally {
+            Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -824,6 +733,7 @@ function Invoke-DuplicateInstanceScenario {
 
     $exePath = Join-Path $workDir $ExeName
     Copy-Item -Path $SourceBin -Destination $exePath
+    $stateHash = Get-ViciusStateIdentityHash -ExePath $exePath
 
     # Fresh logs each run — stale content must not signal readiness or satisfy assertions.
     $ownerLog = Join-Path $LogDir "$Name-owner.log"
@@ -871,10 +781,9 @@ function Invoke-DuplicateInstanceScenario {
         )
 
         Write-Host "  Starting owner: $ExeName $ownerArgs"
-        $ownerProc = Start-Process `
+        $ownerProc = Start-E2EChild `
             -FilePath $exePath `
-            -ArgumentList $ownerArgs `
-            -PassThru -NoNewWindow
+            -ArgumentList $ownerArgs
 
         # Wait until the owner holds the single-instance lock (or exits unexpectedly).
         $deadline = (Get-Date).AddSeconds(30)
@@ -927,10 +836,9 @@ function Invoke-DuplicateInstanceScenario {
             '--log-level', 'debug'
         )
 
-        $dupProc = Start-Process `
+        $dupProc = Start-E2EChild `
             -FilePath $exePath `
-            -ArgumentList $dupArgs `
-            -PassThru -NoNewWindow
+            -ArgumentList $dupArgs
         Wait-ScenarioProcess $dupProc 'Duplicate updater' 15000
         $got = $dupProc.ExitCode
 
@@ -991,7 +899,11 @@ function Invoke-DuplicateInstanceScenario {
             Stop-Process -Id $ownerProc.Id -Force -ErrorAction SilentlyContinue
             $ownerProc.WaitForExit(5000) | Out-Null
         }
-        Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        try {
+            Remove-E2EIsolatedState $stateHash
+        } finally {
+            Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -1054,9 +966,9 @@ function Invoke-SameNameIsolationScenario {
         )
 
         Remove-Item -LiteralPath $logA, $logB -Force -ErrorAction SilentlyContinue
-        $procA = Start-Process -FilePath $exeA -ArgumentList ($commonArgs + @('--log-to-file', $logA)) -PassThru -NoNewWindow
+        $procA = Start-E2EChild -FilePath $exeA -ArgumentList ($commonArgs + @('--log-to-file', $logA))
         Wait-ScenarioProcess $procA 'Same-name updater A'
-        $procB = Start-Process -FilePath $exeB -ArgumentList ($commonArgs + @('--log-to-file', $logB)) -PassThru -NoNewWindow
+        $procB = Start-E2EChild -FilePath $exeB -ArgumentList ($commonArgs + @('--log-to-file', $logB))
         Wait-ScenarioProcess $procB 'Same-name updater B'
 
         $logFailures = @()
@@ -1123,7 +1035,9 @@ foreach ($p in @($MainBin, $SigBin, $ProdBin, $ArtifactsDir, $ServerDir)) {
 
 $serverJob = $null
 $results   = [System.Collections.Generic.List[hashtable]]::new()
-$previousHostingDiagnostics = ${env:Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics}
+$ArtifactsDir = (Resolve-Path -LiteralPath $ArtifactsDir).ProviderPath
+$ServerDir = (Resolve-Path -LiteralPath $ServerDir).ProviderPath
+$LogDir = (Resolve-Path -LiteralPath $LogDir).ProviderPath
 
 try {
     # Payloads the MSI scenarios download. Generated here so no installer binary is committed.
@@ -1136,7 +1050,7 @@ try {
     . (Join-Path $PSScriptRoot 'New-E2EMinimalMsi.ps1')
     New-E2EMinimalMsi -Path (Join-Path $ArtifactsDir 'payload.msi') | Out-Null
 
-    # Build the server first so 'dotnet run --no-build' is fast
+    # Build the server before launching its DLL, unless CI already built it.
     if (-not $SkipBuild) {
         Write-Host 'Building example server...'
         & dotnet build $ServerDir -c Release --nologo -v quiet
@@ -1149,7 +1063,8 @@ try {
         }
     }
 
-    $serverJob = Start-E2EServer
+    $serverJob = Start-E2EServerProcess -ServerDir $ServerDir -ArtifactsDir $ArtifactsDir -LogDir $LogDir `
+        -MinisignSecKey $MinisignSecKey -MinisignPassword $MinisignPassword
 
     # ── HttpRejected sidecar content ────────────────────────────────────────
     # The production binary's config file can override serverUrlTemplate.
@@ -1160,6 +1075,7 @@ try {
     }
 
     # ── Scenario table ───────────────────────────────────────────────────────
+    $isolatedDisableStateId = "e2e-stable-disable-$(New-Guid)"
     $scenarios = @(
         @{
             Name           = 'HappyZip'
@@ -1269,19 +1185,17 @@ try {
             SkipSelfUpdate       = $true
             Sidecar              = @{
                 Name    = 'e2e_UpdatesDisabledStateId_Updater.json'
-                Content = '{"instance":{"stateId":"e2e-stable-disable"}}'
+                Content = '{"instance":{"stateId":"' + $isolatedDisableStateId + '"}}'
             }
             PreScenario          = {
-                $hash = Get-ViciusStateIdentityHash -StateId 'e2e-stable-disable'
+                $hash = Get-ViciusStateIdentityHash -StateId $isolatedDisableStateId
                 $key = Get-ViciusIsolatedStateKey $hash
                 Write-Host "  Seeding stateId key $key UpdatesDisabled=1..."
                 $null = New-Item -Path $key -Force
                 Set-ItemProperty -Path $key -Name 'UpdatesDisabled' -Value 1 -Type DWord
             }
             PostScenario         = {
-                $hash = Get-ViciusStateIdentityHash -StateId 'e2e-stable-disable'
-                $key = Get-ViciusIsolatedStateKey $hash
-                Remove-Item -Path $key -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-E2EIsolatedState (Get-ViciusStateIdentityHash -StateId $isolatedDisableStateId)
             }
             ExpectLogContains    = @(
                 'Using configured stateId for persisted user state',
@@ -1812,6 +1726,7 @@ try {
     }
 
     $notNeededTemp = Join-Path $env:TEMP "vicius-e2e-no-handoff-$(New-Guid)"
+    $notNeededStateId = "e2e-tempcopy-not-needed-$(New-Guid)"
     New-Item -ItemType Directory -Path $notNeededTemp | Out-Null
     $previousTemp = $env:TEMP
     $previousTmp = $env:TMP
@@ -1823,7 +1738,7 @@ try {
             -LocalVersion '2.0.0' -ExpectedExit 202 -SkipSelfUpdate $true `
             -Sidecar @{
                 Name    = 'e2e_TempCopyNotNeeded_Updater.json'
-                Content = '{"instance":{"serverUrlTemplate":"http://localhost:5200/api/e2e/UpToDate/updates.json","authority":"Local","stateId":"e2e-tempcopy-not-needed"},"shared":{"runAsTemporaryCopy":true}}'
+                Content = '{"instance":{"serverUrlTemplate":"http://localhost:5200/api/e2e/UpToDate/updates.json","authority":"Local","stateId":"' + $notNeededStateId + '"},"shared":{"runAsTemporaryCopy":true}}'
             } `
             -PostScenario {
                 if (Get-ChildItem -LiteralPath $notNeededTemp -Directory -Filter 'Vicius-updater-*') {
@@ -1835,7 +1750,11 @@ try {
     } finally {
         $env:TEMP = $previousTemp
         $env:TMP = $previousTmp
-        Remove-Item -LiteralPath $notNeededTemp -Recurse -Force -ErrorAction SilentlyContinue
+        try {
+            Remove-E2EIsolatedState (Get-ViciusStateIdentityHash -StateId $notNeededStateId)
+        } finally {
+            Remove-Item -LiteralPath $notNeededTemp -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     $results.Add((Invoke-Scenario -Name 'TempCopyDirectLaunchRejected' `
@@ -1862,8 +1781,7 @@ try {
     $processArgsResult = Invoke-Scenario -Name 'ProcessArgsRoundTrip' `
         -SourceBin $MainBin -ExeName 'e2e_ProcessArgsRoundTrip_Updater.exe' `
         -LocalVersion '0.0.1' -ExpectedExit 203 -SkipSelfUpdate $true `
-        -PreScenario  { $env:E2E_ARGS_LOG_FILE = $processArgsLogFile } `
-        -PostScenario { Remove-Item Env:\E2E_ARGS_LOG_FILE -ErrorAction SilentlyContinue }
+        -ExtraEnv @{ E2E_ARGS_LOG_FILE = $processArgsLogFile }
 
     $expectedArgs = @('arg with spaces', 'quote"inside', 'trailingback\')
     $actualArgs   = @(if (Test-Path $processArgsLogFile) { Get-Content $processArgsLogFile })
@@ -1877,14 +1795,6 @@ try {
 
 } finally {
     Stop-E2EServer $serverJob
-
-    # Restore env vars cleared on finish
-    Remove-Item Env:\VICIUS_E2E              -ErrorAction SilentlyContinue
-    Remove-Item Env:\E2E_ARTIFACTS_DIR       -ErrorAction SilentlyContinue
-    Remove-Item Env:\ASPNETCORE_URLS         -ErrorAction SilentlyContinue
-    Remove-Item Env:\E2E_MINISIGN_SECKEY     -ErrorAction SilentlyContinue
-    Remove-Item Env:\E2E_MINISIGN_PASSWORD   -ErrorAction SilentlyContinue
-    ${env:Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics} = $previousHostingDiagnostics
 }
 
 # ---------------------------------------------------------------------------

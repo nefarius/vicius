@@ -299,7 +299,8 @@ namespace
                 auto& context = *static_cast<CurlCallbacks*>(opaque);
                 if (size != 0 && count > (std::numeric_limits<size_t>::max)() / size) return 0;
                 const size_t bytes = size * count;
-                if (context.responseStatus != 200 && context.responseStatus != 206)
+                if (context.responseStatus != web::HttpStatus::Ok &&
+                    context.responseStatus != web::HttpStatus::PartialContent)
                     return bytes; // No error, proxy or redirect body may reach the destination.
                 if (!context.headersComplete) return 0;
                 return context.callbacks.write(context.responseStatus, context.result.headers,
@@ -329,6 +330,41 @@ namespace
 
 namespace web
 {
+    std::string_view HttpStatus::ReasonPhrase(long status) noexcept
+    {
+        switch (status)
+        {
+        case Ok: return "OK";
+        case 201: return "Created";
+        case 202: return "Accepted";
+        case 204: return "No Content";
+        case PartialContent: return "Partial Content";
+        case 301: return "Moved Permanently";
+        case 302: return "Found";
+        case 303: return "See Other";
+        case 304: return "Not Modified";
+        case 307: return "Temporary Redirect";
+        case 308: return "Permanent Redirect";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case NotFound: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
+        case 409: return "Conflict";
+        case 410: return "Gone";
+        case 416: return "Range Not Satisfiable";
+        case 422: return "Unprocessable Content";
+        case 429: return "Too Many Requests";
+        case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
+        case 504: return "Gateway Timeout";
+        default: return "Unknown";
+        }
+    }
+
     bool IsAllowedBrowserUrl(std::string_view url)
     {
         return IsAllowedDownloadUrl(url);

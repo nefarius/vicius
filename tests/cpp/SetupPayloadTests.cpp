@@ -1,4 +1,7 @@
+#include "PostponeWindow.h"
 #include "SetupPayload.h"
+#include "UpdateTrustPolicy.h"
+#include "WindowsCommandLine.h"
 
 #include <cstdio>
 #include <initializer_list>
@@ -183,6 +186,42 @@ int main()
     ExpectNone("ZIP path must not use a device name", NormalizeArchivePath("assets/NUL.txt"));
     ExpectNone("ZIP path must not use a stream", NormalizeArchivePath("assets/data.txt:metadata"));
     ExpectNone("ZIP name must not alias trailing spaces", NormalizeArchivePath("assets/data.txt "));
+    ExpectNone("DeleteIfPresent cannot name the install root", setuppayload::NormalizeDispositionPath("."));
+    ExpectNone("DeleteIfPresent cannot escape the install root", setuppayload::NormalizeDispositionPath("../other"));
+    ExpectEq("DeleteIfPresent names ordinary child paths",
+             setuppayload::NormalizeDispositionPath("./assets\\obsolete.txt"), "assets/obsolete.txt");
+
+    using winapi::QuoteWindowsArgument;
+    ExpectTrue("empty argv element", QuoteWindowsArgument(std::string_view{}) == "\"\"");
+    ExpectTrue("spaces in argv element", QuoteWindowsArgument(std::string_view("two words")) == R"("two words")");
+    ExpectTrue("trailing slashes before closing quote",
+               QuoteWindowsArgument(std::wstring_view(LR"(C:\Some Folder\)")) == LR"("C:\Some Folder\\")");
+    ExpectTrue("slash before literal quote",
+               QuoteWindowsArgument(std::string_view(R"(a\"b)")) == R"("a\\\"b")");
+
+    constexpr auto now = postpone::WindowTicks * 2;
+    ExpectTrue("postpone at current time", postpone::IsTimestampInPostponeWindow(now, now));
+    ExpectTrue("one tick before postpone expiry",
+               postpone::IsTimestampInPostponeWindow(now - postpone::WindowTicks + 1, now));
+    ExpectFalse("postpone expires at exactly 24h",
+                postpone::IsTimestampInPostponeWindow(now - postpone::WindowTicks, now));
+    ExpectFalse("future postpone timestamp", postpone::IsTimestampInPostponeWindow(now + 1, now));
+    ExpectFalse("future reading does not underflow", postpone::IsTimestampInPostponeWindow(1, 0));
+
+    struct Pins
+    {
+        std::optional<std::string> subjectName, issuerName, serialNumber, thumbprintSha1, thumbprintSha256;
+    } pins{};
+    ExpectFalse("omitted pins are not pins", updatetrust::HasAnyPin(pins));
+    pins.subjectName = "";
+    pins.thumbprintSha256 = "";
+    ExpectFalse("empty pin values are not pins", updatetrust::HasAnyPin(pins));
+    pins.issuerName = "Test publisher";
+    ExpectTrue("non-empty issuer is a pin", updatetrust::HasAnyPin(pins));
+    ExpectTrue("verified remote manifest may override", updatetrust::AllowsRemoteOverrides(true, false, false));
+    ExpectFalse("unsigned remote manifest cannot override", updatetrust::AllowsRemoteOverrides(false, false, false));
+    ExpectFalse("strict local verification cannot be overridden", updatetrust::AllowsRemoteOverrides(true, true, false));
+    ExpectFalse("local authority cannot be overridden", updatetrust::AllowsRemoteOverrides(true, false, true));
 
     if (g_failed != 0)
     {

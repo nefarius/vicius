@@ -306,4 +306,13 @@ namespace setuppayload
         return normalized;
     }
 
+    // Archive directory markers may describe the root; deployment instructions may not.
+    [[nodiscard]] inline std::optional<std::string> NormalizeDispositionPath(std::string_view name)
+    {
+        auto normalized = NormalizeArchivePath(name);
+        if (!normalized || normalized->empty())
+            return std::nullopt;
+        return normalized;
+    }
+
 }

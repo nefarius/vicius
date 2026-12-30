@@ -4,6 +4,7 @@
 #include <imgui_internal.h>
 #include <shlobj.h>
 #include <wincodec.h>
+#include <array>
 #include <memory>
 #include <utility>
 
@@ -234,7 +235,7 @@ void ui::LoadFonts(HINSTANCE hInstance, const float sizePixels, float scale)
     auto boldFont = findSystemFont(L"SegoeUIVariable-Display.ttf");
     if (boldFont.empty())
         boldFont = findSystemFont(L"segoeuib.ttf");
-    const auto emojiFontFile = findSystemFont(L"seguiemj.ttf");
+    const auto emojiFontFile = findSystemFont(L"seguiemj.ttf").u8string();
 
     struct FontResource
     {
@@ -268,17 +269,50 @@ void ui::LoadFonts(HINSTANCE hInstance, const float sizePixels, float scale)
     file_cfg.Flags |= ImFontFlags_NoLoadError;
 
     static constexpr ImWchar fk_range[] = {ICON_MIN_FK, ICON_MAX_FK, 0};
-    static ImWchar emj_range[] = {0x1, 0x1FFFF, 0};
+    static constexpr ImWchar emj_range[] = {
+        0x200D, 0x200D, 0x203C, 0x203C, 0x2049, 0x2049, 0x20E3, 0x20E3,
+        0x2122, 0x2122, 0x2139, 0x2139,
+        0x2194, 0x2199, 0x21A9, 0x21AA, 0x231A, 0x231B, 0x2328, 0x2328,
+        0x23CF, 0x23CF, 0x23E9, 0x23FA, 0x24C2, 0x24C2, 0x25AA, 0x25AB,
+        0x25B6, 0x25B6, 0x25C0, 0x25C0, 0x25FB, 0x27BF, 0x2934, 0x2935,
+        0x2B05, 0x2B07, 0x2B1B, 0x2B1C, 0x2B50, 0x2B50, 0x2B55, 0x2B55,
+        0x3030, 0x3030, 0x303D, 0x303D, 0x3297, 0x3297, 0x3299, 0x3299, 0xFE0E, 0xFE0F,
+#ifdef IMGUI_USE_WCHAR32
+        0x1F000, 0x1FAFF,
+#endif
+        0
+    };
+    // ImGui 1.92's dynamic atlas uses GlyphExcludeRanges for on-demand
+    // lookup. The legacy ranges argument only controls eager preloading.
+    static constexpr auto emj_excluded = [] {
+        std::array<ImWchar, std::size(emj_range) + 2> excluded{};
+        unsigned begin = 1;
+        size_t out = 0;
+        for (size_t i = 0; emj_range[i] != 0; i += 2)
+        {
+            if (begin < emj_range[i])
+            {
+                excluded[out++] = static_cast<ImWchar>(begin);
+                excluded[out++] = static_cast<ImWchar>(emj_range[i] - 1);
+            }
+            begin = emj_range[i + 1] + 1;
+        }
+        excluded[out++] = static_cast<ImWchar>(begin);
+        excluded[out] = IM_UNICODE_CODEPOINT_MAX;
+        return excluded;
+    }();
+    static_assert(emj_excluded.size() <= 65); // ImGui permits at most 64 values plus the terminator.
 
     ImFontConfig fk_cfg;
     fk_cfg.FontDataOwnedByAtlas = false;
     fk_cfg.MergeMode = true;
 
-    static ImFontConfig emj_cfg;
+    ImFontConfig emj_cfg;
     emj_cfg.OversampleH = emj_cfg.OversampleV = 1;
     emj_cfg.MergeMode = true;
     emj_cfg.Flags |= ImFontFlags_NoLoadError;
     emj_cfg.FontLoaderFlags |= ImGuiFreeTypeBuilderFlags_LoadColor;
+    emj_cfg.GlyphExcludeRanges = emj_excluded.data();
 
     // Helper: add a regular or bold font slot at a given size multiplier.
     // Loads from a system file path when available, otherwise falls back to
@@ -313,8 +347,7 @@ void ui::LoadFonts(HINSTANCE hInstance, const float sizePixels, float scale)
         // Merge color emoji (optional — file may not exist)
         if (font && !emojiFontFile.empty())
         {
-            const auto utf8 = emojiFontFile.u8string();
-            io.Fonts->AddFontFromFileTTF(reinterpret_cast<const char*>(utf8.c_str()), sz, &emj_cfg, emj_range);
+            io.Fonts->AddFontFromFileTTF(reinterpret_cast<const char*>(emojiFontFile.c_str()), sz, &emj_cfg, emj_range);
         }
 
         return font;
@@ -327,7 +360,7 @@ void ui::LoadFonts(HINSTANCE hInstance, const float sizePixels, float scale)
     G_Font_Bold = addFontSlot(boldFont, rudaBold, 1.0f);
 
     // Heading H3 = bold 1.0× (same size as body, but bold face)
-    G_Font_H3 = addFontSlot(boldFont, rudaBold, 1.0f);
+    G_Font_H3 = G_Font_Bold;
 
     // Heading H2 = bold 1.2×
     G_Font_H2 = addFontSlot(boldFont, rudaBold, 1.2f);

@@ -102,9 +102,6 @@
     <ClCompile Include="md4c.c">
       <Filter>Source Files\3rd</Filter>
     </ClCompile>
-    <ClCompile Include="MimeTypes.cpp">
-      <Filter>Source Files\3rd</Filter>
-    </ClCompile>
     <ClCompile Include="InstanceConfig.ProductInUse.cpp">
       <Filter>Source Files\Models</Filter>
     </ClCompile>
@@ -129,9 +126,6 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Http.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="ImGuiConfig.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="pch.h">
@@ -191,9 +185,6 @@
     <ClInclude Include="NAuthenticode.h">
       <Filter>Header Files\Authenticode</Filter>
     </ClInclude>
-    <ClInclude Include="argh.h">
-      <Filter>Header Files\3rd</Filter>
-    </ClInclude>
     <ClInclude Include="IconsForkAwesome.h">
       <Filter>Header Files\3rd</Filter>
     </ClInclude>
@@ -204,9 +195,6 @@
       <Filter>Header Files\3rd</Filter>
     </ClInclude>
     <ClInclude Include="md4c.h">
-      <Filter>Header Files\3rd</Filter>
-    </ClInclude>
-    <ClInclude Include="MimeTypes.h">
       <Filter>Header Files\3rd</Filter>
     </ClInclude>
   </ItemGroup>
@@ -246,6 +234,5 @@
   <ItemGroup>
     <CopyFileToFolders Include="nefarius_HidHide_Updater.json" />
     <None Include="cpp.hint" />
-    <None Include="selfupdater\x64\selfupdater.dll" />
   </ItemGroup>
 </Project>

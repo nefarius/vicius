@@ -167,7 +167,7 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>SFML_STATIC;WIN32;_DEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;_DEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <LanguageStandard>stdcpplatest</LanguageStandard>
@@ -180,7 +180,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
       <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)selfupdater.dll"</AdditionalOptions>
@@ -193,7 +193,7 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>SFML_STATIC;_DEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <LanguageStandard>stdcpplatest</LanguageStandard>
@@ -206,7 +206,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
       <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)selfupdater.dll"</AdditionalOptions>
@@ -219,7 +219,7 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>SFML_STATIC;_DEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <LanguageStandard>stdcpplatest</LanguageStandard>
@@ -232,7 +232,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
       <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)selfupdater.dll"</AdditionalOptions>
@@ -247,7 +247,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>SFML_STATIC;WIN32;NDEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <LanguageStandard>stdcpplatest</LanguageStandard>
@@ -262,7 +262,7 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
       <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)selfupdater.dll"</AdditionalOptions>
@@ -277,7 +277,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>SFML_STATIC;NDEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <LanguageStandard>stdcpplatest</LanguageStandard>
@@ -292,7 +292,7 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
       <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)selfupdater.dll"</AdditionalOptions>
@@ -307,7 +307,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>SFML_STATIC;NDEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <LanguageStandard>stdcpplatest</LanguageStandard>
@@ -322,7 +322,7 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
       <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)selfupdater.dll"</AdditionalOptions>
@@ -344,14 +344,6 @@
     <ClCompile Include="InstanceConfig.Template.cpp" />
     <ClCompile Include="md4c.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="MimeTypes.cpp">
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">NotUsing</PrecompiledHeader>
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">NotUsing</PrecompiledHeader>
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">NotUsing</PrecompiledHeader>
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">NotUsing</PrecompiledHeader>
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">NotUsing</PrecompiledHeader>
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="NAuthenticode.cpp" />
     <ClCompile Include="pch.cpp">
@@ -377,19 +369,16 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="ADL.hpp" />
-    <ClInclude Include="argh.h" />
     <ClInclude Include="Crypto.h" />
     <ClInclude Include="Http.h" />
     <ClInclude Include="CustomizeMe.h" />
     <ClInclude Include="DownloadAndInstall.hpp" />
     <ClInclude Include="Formatters.h" />
     <ClInclude Include="IconsForkAwesome.h" />
-    <ClInclude Include="ImGuiConfig.h" />
     <ClInclude Include="imgui_md.h" />
     <ClInclude Include="inipp.h" />
     <ClInclude Include="MarkdownParserFlags.h" />
     <ClInclude Include="md4c.h" />
-    <ClInclude Include="MimeTypes.h" />
     <ClInclude Include="models\CommonTypes.hpp" />
     <ClInclude Include="models\DownloadLocationConfig.h" />
     <ClInclude Include="models\InstanceConfig.hpp" />
@@ -418,11 +407,10 @@
     <Image Include="favicon.ico" />
   </ItemGroup>
   <ItemGroup>
-    <CopyFileToFolders Include="nefarius_HidHide_Updater.json">
+    <CopyFileToFolders Include="nefarius_HidHide_Updater.json" Condition="'$(Configuration)'=='Debug'">
       <FileType>Document</FileType>
     </CopyFileToFolders>
     <None Include="cpp.hint" />
-    <None Include="selfupdater\x64\selfupdater.dll" />
   </ItemGroup>
   <ItemGroup>
     <Font Include="fonts\forkawesome-webfont.ttf" />
@@ -436,10 +424,14 @@
   <ItemGroup>
     <ProjectReference Include="..\dll\dll.vcxproj">
       <Project>{b96525f6-9e7d-4e69-ab16-3397492aee30}</Project>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
     </ProjectReference>
   </ItemGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'">
+    <ViciusSelfUpdaterResourceSubdir>debug\</ViciusSelfUpdaterResourceSubdir>
+  </PropertyGroup>
   <PropertyGroup Condition="'$(ViciusSelfUpdaterAllowLoopbackHttp)'=='true'">
-    <ViciusSelfUpdaterResourceSubdir>e2e\</ViciusSelfUpdaterResourceSubdir>
+    <ViciusSelfUpdaterResourceSubdir>$(ViciusSelfUpdaterResourceSubdir)e2e\</ViciusSelfUpdaterResourceSubdir>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(ViciusSelfUpdaterAllowLoopbackHttp)'=='true'">
     <ClCompile>
@@ -447,8 +439,18 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup>
+    <ClCompile>
+      <ControlFlowGuard>Guard</ControlFlowGuard>
+      <PreprocessorDefinitions>WINVER=0x0A00;_WIN32_WINNT=0x0A00;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <Link>
-      <AdditionalOptions>/DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalDependencies>msi.lib;winhttp.lib;wintrust.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/guard:cf /DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Platform)'=='x64'">
+    <Link>
+      <AdditionalOptions>/CETCOMPAT %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

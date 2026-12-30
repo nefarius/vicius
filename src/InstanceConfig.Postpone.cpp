@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "PostponeWindow.h"
 #include <InstanceConfig.hpp>
 
 #define NV_LEGACY_POSTPONE_KEY_TEMPLATE      "SOFTWARE\\Nefarius Software Solutions e.U.\\{}\\Postpone"
@@ -126,10 +127,7 @@ namespace
         {
             return (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
         };
-        const auto nowTicks = ticks(currentTime);
-        const auto lastTicks = ticks(lastTime);
-        constexpr uint64_t kPostponeWindowTicks = 24ULL * 60 * 60 * 10'000'000; // 100 ns units
-        return lastTicks <= nowTicks && nowTicks - lastTicks < kPostponeWindowTicks;
+        return postpone::IsTimestampInPostponeWindow(ticks(lastTime), ticks(currentTime));
     }
 }
 
@@ -145,6 +143,10 @@ std::filesystem::path models::InstanceConfig::GetOriginalUpdaterPath() const
 
 std::string models::InstanceConfig::GetStateIdentityHash() const
 {
+    const std::scoped_lock lock(stateIdentityMutex);
+    if (!cachedStateIdentityHash.empty() && cachedStateId == stateId)
+        return cachedStateIdentityHash;
+
     std::string typed;
     if (stateId.has_value() && !stateId->empty())
     {
@@ -157,7 +159,10 @@ std::string models::InstanceConfig::GetStateIdentityHash() const
 
     SHA256 sha;
     sha.add(typed.data(), typed.size());
-    return sha.getHash();
+    auto hash = sha.getHash();
+    cachedStateId = stateId;
+    cachedStateIdentityHash.swap(hash);
+    return cachedStateIdentityHash;
 }
 
 namespace

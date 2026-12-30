@@ -2,7 +2,9 @@
 #include <curl/curl.h>
 #include <atomic>
 #include <list>
+#include <mutex>
 #include <string>
+#include <string_view>
 
 #include "NetworkConfig.hpp"
 #include "UpdateResponse.hpp"
@@ -76,6 +78,11 @@ namespace models
         std::vector<std::string> fallbackUpdateRequestUrls;
         /** Full pathname of the updater parent process file, if any */
         std::optional<std::filesystem::path> parentAppPath;
+        // The fallback path is fixed before the first state lookup; the public
+        // stateId can still change (e.g. JSON deserialization).
+        mutable std::mutex stateIdentityMutex;
+        mutable std::optional<std::string> cachedStateId;
+        mutable std::string cachedStateIdentityHash;
         /**
          * Process to terminate before update. This is a handle received from an external
          * caller (--terminate-process-before-update), duplicated by them with
@@ -205,7 +212,7 @@ namespace models
 
         std::filesystem::path GetAppPath() const { return appPath; }
         semver::version GetAppVersion() const { return appVersion; }
-        std::string GetAppFilename() const { return appFilename; }
+        const std::string& GetAppFilename() const { return appFilename; }
 
         /**
          * \brief Path used as the single-instance concurrency key.
@@ -222,8 +229,8 @@ namespace models
 
         [[nodiscard]] bool IsTemporaryCopy() const { return isTemporaryCopy; }
 
-        std::string GetWindowTitle() const { return merged.windowTitle; }
-        std::string GetProductName() const { return merged.productName; }
+        const std::string& GetWindowTitle() const { return merged.windowTitle; }
+        const std::string& GetProductName() const { return merged.productName; }
         bool IsRemindButtonHidden() const { return merged.hideRemindButton; }
         bool CanUserDisableUpdates() const { return merged.allowUserToDisableUpdates; }
 
@@ -257,7 +264,7 @@ namespace models
         /**
          * \brief Returns the most recent download failure reason, if any.
          */
-        [[nodiscard]] std::string GetLastDownloadError() const { return lastDownloadError; }
+        [[nodiscard]] const std::string& GetLastDownloadError() const { return lastDownloadError; }
 
         void SetLastDownloadError(const std::string& error) { lastDownloadError = error; }
 
@@ -544,18 +551,22 @@ namespace models
          * \brief Gets the help URL, if provided.
          * \return The optional help URL, if set.
          */
-        std::optional<std::string> GetHelpUrl()
+        std::optional<std::string_view> GetHelpUrl() const
         {
-            return remote.instance.has_value() ? remote.instance.value().helpUrl : std::nullopt;
+            if (remote.instance && remote.instance->helpUrl)
+                return std::string_view(*remote.instance->helpUrl);
+            return std::nullopt;
         }
 
         /**
          * \brief Gets the help URL for installation failures, if provided.
          * \return The optional help URL, if set.
          */
-        std::optional<std::string> GetInstallErrorUrl()
+        std::optional<std::string_view> GetInstallErrorUrl() const
         {
-            return merged.installationErrorUrl.empty() ? std::nullopt : std::optional(merged.installationErrorUrl);
+            if (!merged.installationErrorUrl.empty())
+                return std::string_view(merged.installationErrorUrl);
+            return std::nullopt;
         }
 
         /**

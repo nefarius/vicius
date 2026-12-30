@@ -28,6 +28,7 @@
 
 #include "md4c.h"
 #include "imgui.h"
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -159,7 +160,14 @@ private:
 	unsigned m_image_depth = 0;
 	int m_next_image_id = 0;
 
-	MD_PARSER m_md;
+	// Own callback data; MD4C's text and detail pointers only live during parsing.
+	// Keep only the active document; replay with current ImGui state each frame.
+	using ParseEvent = std::function<void(imgui_md&)>;
+	std::string m_document;
+	std::string m_event_text;
+	std::vector<ParseEvent> m_events;
+	int m_parse_result = 0;
+	int parse_document();
 };
 
 #endif  /* IMGUI_MD_H */

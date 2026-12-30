@@ -3,6 +3,7 @@
 #include "InstanceConfig.hpp"
 #include "NAuthenticode.h"
 #include "Raii.h"
+#include "UpdateTrustPolicy.h"
 
 #include <array>
 #include <limits>
@@ -11,16 +12,8 @@
 
 namespace
 {
-    bool HasPin(const std::optional<std::string>& pin)
-    {
-        return pin && !pin->empty();
-    }
-
-    bool HasAnyPin(const models::SignatureConfig& pins)
-    {
-        return HasPin(pins.subjectName) || HasPin(pins.issuerName) || HasPin(pins.serialNumber) ||
-               HasPin(pins.thumbprintSha1) || HasPin(pins.thumbprintSha256);
-    }
+    using updatetrust::HasAnyPin;
+    using updatetrust::HasPin;
 
     std::wstring Utf8ToWide(const std::string_view text)
     {
@@ -180,7 +173,7 @@ std::expected<void, models::UpdaterFailure> models::InstanceConfig::VerifyReleas
     // them. Also enforce build-time trust, local authority and CLI strict mode here.
     bool allowReleaseOverrides = false;
 #if defined(NV_MANIFEST_PUBLIC_KEY)
-    allowReleaseOverrides = !strictVerification && authority != Authority::Local;
+    allowReleaseOverrides = updatetrust::AllowsRemoteOverrides(true, strictVerification, authority == Authority::Local);
 #endif
     const auto policy = strictVerification ? SignatureComparisonPolicy::Strict :
         (allowReleaseOverrides ? release.signaturePolicy.value_or(merged.signaturePolicy) : merged.signaturePolicy);

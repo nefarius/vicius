@@ -1,6 +1,7 @@
 <Project>
   <!-- VcpkgRoot is resolved in Directory.Build.props and carries over here. -->
-  <Import Project="$(VcpkgRoot)scripts\buildsystems\msbuild\vcpkg.targets" />
+  <Import Project="$(VcpkgRoot)scripts\buildsystems\msbuild\vcpkg.targets"
+          Condition="'$(MSBuildProjectExtension)' == '.vcxproj' And '$(VcpkgRoot)' != '' And Exists('$(VcpkgRoot)scripts\buildsystems\msbuild\vcpkg.targets')" />
   <!--
     vcpkg.targets already runs VcpkgBootstrap (once per MSBuild invocation)
     before VcpkgInstallManifestDependencies. A PreBuildEvent that also called

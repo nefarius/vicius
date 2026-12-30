@@ -25,7 +25,6 @@
     "scope-guard",
     "curlpp",
     "inja",
-    "cpp-httplib",
     "libzip",
     "neflib",
     "directxtk",

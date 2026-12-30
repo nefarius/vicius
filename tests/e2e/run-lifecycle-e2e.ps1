@@ -54,9 +54,11 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'E2EHelpers.ps1')
 
-if (Test-Path $LogDir) { Remove-Item $LogDir -Recurse -Force }
-New-Item -ItemType Directory -Path $LogDir | Out-Null
+New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+$LogDir = (Resolve-Path -LiteralPath $LogDir).ProviderPath
+$ServerDir = (Resolve-Path -LiteralPath $ServerDir).ProviderPath
 
 # ---------------------------------------------------------------------------
 # Win32 helpers: find the updater's top-level window by owning PID and post
@@ -99,8 +101,9 @@ function Find-MainWindow {
         }
         $script:found = [IntPtr]::Zero
         [void][ViciusE2E.Win32]::EnumWindows($callback, [IntPtr]::Zero)
+        if ($Process.HasExited) { break }
         if ($script:found -ne [IntPtr]::Zero) { return $script:found }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 50
     }
     return [IntPtr]::Zero
 }
@@ -109,73 +112,6 @@ function Send-WmClose {
     param([IntPtr] $HWnd)
     if (-not [ViciusE2E.Win32]::PostMessageW($HWnd, [ViciusE2E.Win32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)) {
         throw 'Posting WM_CLOSE failed.'
-    }
-}
-
-# ---------------------------------------------------------------------------
-# Server lifecycle (mirrors run-e2e.ps1)
-# ---------------------------------------------------------------------------
-
-function Start-E2EServer {
-    if (-not $SkipBuild) {
-        Write-Host 'Building example server...'
-        & dotnet build $ServerDir -c Release --nologo -v quiet | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit $LASTEXITCODE" }
-    } else {
-        Write-Host 'Skipping example server build (-SkipBuild).'
-        $serverDll = Join-Path $ServerDir 'bin' 'Release' 'net10.0' 'server.dll'
-        if (-not (Test-Path -LiteralPath $serverDll)) {
-            throw "SkipBuild was set but the example server is not built: $serverDll"
-        }
-    }
-
-    Write-Host 'Starting example server...'
-    $env:VICIUS_E2E        = '1'
-    $env:E2E_ARTIFACTS_DIR = $ArtifactsDir
-    $env:ASPNETCORE_URLS   = 'http://localhost:5200'
-    $env:ASPNETCORE_ENVIRONMENT = 'Development'
-    ${env:Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics} = 'Information'
-
-    $serverDll = Join-Path $ServerDir 'bin' 'Release' 'net10.0' 'server.dll'
-
-    $job = Start-Process `
-        -FilePath 'dotnet' `
-        -ArgumentList $serverDll `
-        -PassThru `
-        -NoNewWindow `
-        -RedirectStandardOutput (Join-Path $LogDir 'server.stdout.txt') `
-        -RedirectStandardError  (Join-Path $LogDir 'server.stderr.txt')
-
-    $readyUrl = 'http://localhost:5200/api/vicius/master/schema.json'
-    $deadline = (Get-Date).AddSeconds(60)
-    $ready = $false
-    Write-Host "  Waiting for server readiness at $readyUrl ..."
-    while ((Get-Date) -lt $deadline) {
-        if ($job.HasExited) {
-            $stderr = Get-Content (Join-Path $LogDir 'server.stderr.txt') -Raw -ErrorAction SilentlyContinue
-            throw "Example server exited unexpectedly (exit code $($job.ExitCode)).`nRecent stderr:`n$stderr"
-        }
-        try {
-            $r = Invoke-WebRequest -Uri $readyUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
-            if ($r.StatusCode -eq 200) { $ready = $true; break }
-        } catch { }
-        Start-Sleep -Milliseconds 100
-    }
-
-    if (-not $ready) {
-        Stop-Process -Id $job.Id -Force -ErrorAction SilentlyContinue
-        throw 'Example server did not become ready within 60 seconds.'
-    }
-
-    Write-Host "  Server is ready (PID $($job.Id))."
-    return $job
-}
-
-function Stop-E2EServer([System.Diagnostics.Process] $job) {
-    if ($job -and -not $job.HasExited) {
-        Write-Host 'Stopping example server...'
-        Stop-Process -Id $job.Id -Force -ErrorAction SilentlyContinue
-        $job.WaitForExit(5000) | Out-Null
     }
 }
 
@@ -217,7 +153,7 @@ function Wait-LifecycleReady {
             }
         }
 
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 50
     }
 
     $wanted = if ($ReadyRequestPattern) { 'the delayed artifact request' } else { 'a child process' }
@@ -241,6 +177,7 @@ function Invoke-LifecycleScenario {
         [int]      $WindowTimeoutMs = 20000,
         [int]      $ReadyTimeoutMs = 20000, # fail if readiness evidence never appears
         [int]      $BoundedExitTimeoutMs,   # process must exit within this long after WM_CLOSE
+        [int]      $ScenarioTimeoutMs = 45000,
         [hashtable]$ExtraEnv = @{}
     )
 
@@ -248,37 +185,35 @@ function Invoke-LifecycleScenario {
     Write-Host "  Scenario: $Name"
     Write-Host "──────────────────────────────────────────────────────────"
 
-    $workDir = Join-Path $env:TEMP "vicius-e2e-lifecycle-$Name-$(New-Guid)"
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $workDir = Join-Path $env:TEMP "vicius E2E lifecycle $Name $(New-Guid)"
     New-Item -ItemType Directory -Path $workDir | Out-Null
 
     $exePath = Join-Path $workDir $ExeName
-    Copy-Item -Path $MainBin -Destination $exePath
-
-    $sidecarPath = Join-Path $workDir $Sidecar.Name
-    $Sidecar.Content | Set-Content -Path $sidecarPath -Encoding utf8
-
     $logFile = Join-Path $LogDir "$Name.log"
 
-    $prevEnv = @{}
-    foreach ($k in $ExtraEnv.Keys) {
-        $prevEnv[$k] = [System.Environment]::GetEnvironmentVariable($k)
-        [System.Environment]::SetEnvironmentVariable($k, $ExtraEnv[$k])
-    }
-    $prevEnv['NV_E2E_AUTO_ADVANCE'] = $env:NV_E2E_AUTO_ADVANCE
-    [System.Environment]::SetEnvironmentVariable('NV_E2E_AUTO_ADVANCE', '1')
-
+    $stateHash = $null
     $result = @{ Name = $Name; Passed = $false; Note = '' }
 
     try {
-        $proc = Start-Process `
+        Copy-Item -LiteralPath $MainBin -Destination $exePath
+        $stateHash = Get-ViciusStateIdentityHash -ExePath $exePath
+        $sidecarPath = Join-Path $workDir $Sidecar.Name
+        $Sidecar.Content | Set-Content -LiteralPath $sidecarPath -Encoding utf8
+        Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+
+        $childEnvironment = $ExtraEnv.Clone()
+        $childEnvironment.NV_E2E_AUTO_ADVANCE = '1'
+        $proc = Start-E2EChild `
             -FilePath $exePath `
             -ArgumentList '--force-local-version', '0.0.1', '--ignore-busy-state', '--skip-self-update',
                           '--log-to-file', $logFile, '--log-level', 'debug' `
-            -PassThru -NoNewWindow
+            -Environment $childEnvironment
 
         try {
             Write-Host "  Launched PID $($proc.Id); waiting for main window..."
-            $hwnd = Find-MainWindow -Process $proc -TimeoutMs $WindowTimeoutMs
+            $hwnd = Find-MainWindow -Process $proc `
+                -TimeoutMs ([Math]::Min($WindowTimeoutMs, (Get-E2ERemainingMs $timer $ScenarioTimeoutMs $Name)))
             if ($hwnd -eq [IntPtr]::Zero) {
                 $result.Note = if ($proc.HasExited) {
                     "Process exited before its main window appeared (exit code $($proc.ExitCode))"
@@ -292,7 +227,7 @@ function Invoke-LifecycleScenario {
             $readyParams = @{
                 Process             = $proc
                 ReadyRequestPattern = $ReadyRequestPattern
-                TimeoutMs           = $ReadyTimeoutMs
+                TimeoutMs           = [Math]::Min($ReadyTimeoutMs, (Get-E2ERemainingMs $timer $ScenarioTimeoutMs $Name))
             }
             if ($ReadyAnyChildProcess) { $readyParams.ReadyAnyChildProcess = $true }
             $ready = Wait-LifecycleReady @readyParams
@@ -309,14 +244,19 @@ function Invoke-LifecycleScenario {
                 return $result
             }
 
+            if ($ReadyRequestPattern -and (Select-String -LiteralPath (Join-Path $LogDir 'server.stdout.txt') `
+                -Pattern 'Request finished .*payload\.zip\?delayMs=\d+' -Quiet)) {
+                throw 'Delayed payload response already completed before WM_CLOSE.'
+            }
+            $exitTimeout = [Math]::Min($BoundedExitTimeoutMs, (Get-E2ERemainingMs $timer $ScenarioTimeoutMs $Name))
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             Send-WmClose -HWnd $hwnd
 
-            $exited = $proc.WaitForExit($BoundedExitTimeoutMs)
+            $exited = $proc.WaitForExit($exitTimeout)
             $sw.Stop()
 
             if (-not $exited) {
-                $result.Note = "Did not exit within ${BoundedExitTimeoutMs}ms of WM_CLOSE (hang) - killing"
+                $result.Note = "Did not exit within ${exitTimeout}ms of WM_CLOSE (hang) - killing"
                 return $result
             }
 
@@ -361,10 +301,11 @@ function Invoke-LifecycleScenario {
         return $result
     }
     finally {
-        foreach ($k in $prevEnv.Keys) {
-            [System.Environment]::SetEnvironmentVariable($k, $prevEnv[$k])
+        try {
+            if ($stateHash) { Remove-E2EIsolatedState $stateHash }
+        } finally {
+            Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
         }
-        Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -373,9 +314,12 @@ function Invoke-LifecycleScenario {
 # ---------------------------------------------------------------------------
 
 $serverJob = $null
-$previousHostingDiagnostics = ${env:Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics}
 try {
-    $serverJob = Start-E2EServer
+    if (-not $SkipBuild) {
+        & dotnet build $ServerDir -c Release --nologo -v quiet
+        if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit $LASTEXITCODE" }
+    }
+    $serverJob = Start-E2EServerProcess -ServerDir $ServerDir -ArtifactsDir $ArtifactsDir -LogDir $LogDir
 
     # The server delays the artifact response by 8s (E2ELifecycleEndpoint.cs).
     # The changelog image fetch now requires HTTPS, so only the release download
@@ -393,7 +337,7 @@ try {
         } `
         -ExpectedExitCodes @(0) `
         -ReadyRequestPattern 'E2E delayed payload download started' `
-        -BoundedExitTimeoutMs 7000))
+        -BoundedExitTimeoutMs 4000))
 
     # setup.exe sleeps for E2E_EXIT_DELAY_MS (inherited) before exiting. Poll until
     # the child setup process is actually running,
@@ -415,7 +359,6 @@ try {
 }
 finally {
     Stop-E2EServer $serverJob
-    ${env:Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics} = $previousHostingDiagnostics
 }
 
 # ---------------------------------------------------------------------------

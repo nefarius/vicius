@@ -7,6 +7,7 @@
 #include "SingleInstance.h"
 
 #include <curlpp/cURLpp.hpp>
+#include <imgui_internal.h>
 #include <winrt/base.h>
 
 #include <cstdlib>
@@ -795,6 +796,23 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
     ImVec4 clear_color = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
 
+    // The GUI uses the filtered/sorted releases from RequestUpdateInfo() for
+    // this entire run. Selection changes the index, not the underlying list.
+    struct ReleaseLabels
+    {
+        std::string published;
+        std::string size;
+    };
+    std::vector<ReleaseLabels> releaseLabels;
+    if (!cfg.HasSingleRelease())
+    {
+        const auto& releases = cfg.GetReleases();
+        releaseLabels.reserve(releases.size());
+        for (const auto& release : releases)
+            releaseLabels.push_back({util::FormatPublishedDate(release.publishedAt),
+                                     util::FormatByteSize(release.downloadSize)});
+    }
+
     auto currentPage = WizardPage::Start;
     auto instStep = DownloadAndInstallStep::Begin;
     bool isCancelDisabled = false;
@@ -829,8 +847,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 #endif
 
     // Main loop
-    using Clock = std::chrono::steady_clock;
-    auto lastPresent = Clock::now();
     DWORD timeoutMs = 0;
     bool done = false;
     while (!done)
@@ -896,7 +912,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
         if (g_Minimized)
         {
-            timeoutMs = 250;
+            // Restore, activation and close all wake through the Win32 queue/event.
+            timeoutMs = INFINITE;
             continue;
         }
 
@@ -954,9 +971,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
+        markdown::UpdateImages();
 
 #pragma region Main ImGui content building
 
+        const auto pageAtFrameStart = currentPage;
+        const auto stepAtFrameStart = instStep;
         ImGuiWindowFlags flags =
             ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
@@ -1045,12 +1065,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                     }
                 }
 
-                if (cfg.GetHelpUrl().has_value())
+                if (const auto helpUrl = cfg.GetHelpUrl())
                 {
                     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(20));
                     if (ImGui::Button(ICON_FK_QUESTION " Open help web page"))
                     {
-                        (void)winapi::OpenExternalUrl(*cfg.GetHelpUrl());
+                        (void)winapi::OpenExternalUrl(*helpUrl);
                     }
                 }
 
@@ -1146,7 +1166,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                     ImVec2(changelogRegionWidth, changelogHeight),
                     true,
                     ImGuiWindowFlags_None))
-                    markdown::RenderChangelog(release.summary.empty() ? "This release contains no summary." : release.summary, cfg);
+                {
+                    static const std::string noSummary = "This release contains no summary.";
+                    markdown::RenderChangelog(release.summary.empty() ? noSummary : release.summary, cfg);
+                }
                 ImGui::EndChild();
 
                 // Place "Download and install" to the left of the always-present Cancel button.
@@ -1254,12 +1277,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                         ImGui::TextUnformatted(release.version.c_str());
 
                         ImGui::TableNextColumn();
-                        const auto published = util::FormatPublishedDate(release.publishedAt);
-                        ImGui::TextUnformatted(published.c_str());
+                        ImGui::TextUnformatted(releaseLabels[ i ].published.c_str());
 
                         ImGui::TableNextColumn();
-                        const auto sizeText = util::FormatByteSize(release.downloadSize);
-                        ImGui::TextUnformatted(sizeText.c_str());
+                        ImGui::TextUnformatted(releaseLabels[ i ].size.c_str());
 
                         ImGui::PopID();
                     }
@@ -1465,7 +1486,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                         ImGui::Text(ICON_FK_EXCLAMATION_TRIANGLE " Verification failed");
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(10));
 
-                        if (const auto details = cfg.GetLastDownloadError(); !details.empty())
+                        if (const auto& details = cfg.GetLastDownloadError(); !details.empty())
                         {
                             ImGui::TextWrapped("%s", details.c_str());
                         }
@@ -1494,7 +1515,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
                         ImGui::Text(ICON_FK_EXCLAMATION_TRIANGLE " Download failed");
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(10));
-                        if (const auto details = cfg.GetLastDownloadError(); !details.empty())
+                        if (const auto& details = cfg.GetLastDownloadError(); !details.empty())
                         {
                             ImGui::TextWrapped("%s", details.c_str());
                         }
@@ -1611,12 +1632,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                         std::call_once(errorUrlTriggered,
                                        [ &cfg ]()
                                        {
-                                           if (!cfg.GetInstallErrorUrl().has_value())
+                                           if (const auto url = cfg.GetInstallErrorUrl())
                                            {
-                                               return;
+                                               (void)winapi::OpenExternalUrl(*url);
                                            }
-
-                                           (void)winapi::OpenExternalUrl(*cfg.GetInstallErrorUrl());
                                        });
 
                         if (lastWin32Error == ERROR_SUCCESS && lastExitCode != 0)
@@ -1659,7 +1678,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                                 }
                             }
                         }
-                        else if (const auto details = cfg.GetLastDownloadError(); !details.empty())
+                        else if (const auto& details = cfg.GetLastDownloadError(); !details.empty())
                         {
                             // Launch or extraction failure — surface the descriptive error string.
                             ImGui::Text(ICON_FK_EXCLAMATION_TRIANGLE " Error! Installation failed.");
@@ -1762,7 +1781,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
         // Present
         HRESULT hr = g_pSwapChain->Present(1, 0); // Present with vsync
-        lastPresent = Clock::now();
         if (!HandleDeviceLost(hwnd, hr))
         {
             status = NV_E_CREATE_D3D_DEVICE;
@@ -1772,21 +1790,48 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
         }
         g_SwapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);
 
-        if (g_Minimized || g_SwapChainOccluded)
+        if (g_Minimized)
         {
+            timeoutMs = INFINITE;
+        }
+        else if (g_SwapChainOccluded)
+        {
+            // Legacy swap chains need a bounded Present(TEST) probe: an
+            // overlapping window moving away need not send us a message.
             timeoutMs = 250;
         }
-        else if (g_FramesToRender > 0 || g_AnimationActive)
+        else if (currentPage != pageAtFrameStart || instStep != stepAtFrameStart ||
+                 g_PendingDpiScale || g_PendingStyleUpdate || (g_ResizeWidth && g_ResizeHeight))
+        {
+            // Also covers programmatic navigation and fast async completions
+            // which can advance the state without drawing a progress bar.
+            g_FramesToRender = 3;
+            timeoutMs = 0;
+        }
+        else if (!ImGui::GetCurrentContext()->InputEventsQueue.empty())
+        {
+            // ImGui may deliberately split a burst of queued Win32 input over
+            // several frames; draining only the Win32 queue isn't sufficient.
+            timeoutMs = 0;
+        }
+        else if (g_FramesToRender > 0 || g_AnimationActive ||
+                 ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+                 ImGui::IsKeyDown(ImGuiKey_Tab) || ImGui::IsKeyDown(ImGuiKey_LeftArrow) ||
+                 ImGui::IsKeyDown(ImGuiKey_RightArrow) || ImGui::IsKeyDown(ImGuiKey_UpArrow) ||
+                 ImGui::IsKeyDown(ImGuiKey_DownArrow) || ImGui::IsKeyDown(ImGuiKey_PageUp) ||
+                 ImGui::IsKeyDown(ImGuiKey_PageDown))
         {
             if (g_FramesToRender > 0)
                 --g_FramesToRender;
-            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                Clock::now() - lastPresent).count();
-            timeoutMs = elapsedMs >= 16 ? 0 : static_cast<DWORD>(16 - elapsedMs);
+            timeoutMs = 16;
+        }
+        else if (const auto imageDelay = markdown::ImageRedrawDelay())
+        {
+            timeoutMs = static_cast<DWORD>(imageDelay->count());
         }
         else
         {
-            timeoutMs = 100;
+            timeoutMs = INFINITE;
         }
     }
 

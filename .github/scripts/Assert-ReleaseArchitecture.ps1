@@ -18,8 +18,8 @@
 Set-StrictMode -Version Latest
 
 # Architecture folder name -> required IMAGE_FILE_HEADER.Machine value plus
-# whether that architecture also ships a UPX-packed variant (build.yml skips
-# UPX for ARM64, so only x64 does).
+# whether that architecture also ships the packed-name variant (the x64
+# compatibility filename is retained even when UPX cannot pack a guarded PE).
 # Adding an entry here is the only supported way to release a new architecture.
 $script:ReleaseArchitectures = [ordered]@{
     'x64'   = @{ Machine = 0x8664; Packed = $true }   # IMAGE_FILE_MACHINE_AMD64
@@ -145,11 +145,13 @@ function Assert-ReleaseArchitecture
             throw "Unexpected files in ${arch}: $names. Allowed: $($allowed -join ', ')."
         }
 
-        # The unsuffixed executable is what consumers rename and ship, so its
-        # absence means the archive is unusable even if everything else passes.
-        if (-not ($files | Where-Object { $_.Name -eq "$UpdaterName.exe" }))
+        foreach ($requiredName in $allowed)
         {
-            throw "Architecture $arch is missing the canonical $UpdaterName.exe."
+            $matching = @($files | Where-Object { $_.Name -eq $requiredName })
+            if ($matching.Count -ne 1 -or $matching[0].DirectoryName -ne (Get-Item -LiteralPath $archRoot).FullName)
+            {
+                throw "Architecture $arch must contain exactly one $requiredName directly in $archRoot."
+            }
         }
 
         foreach ($file in $files)

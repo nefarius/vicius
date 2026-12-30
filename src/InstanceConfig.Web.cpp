@@ -2,6 +2,7 @@
 #include "Http.h"
 #include "Util.h"
 #include "SetupPayload.h"
+#include "UpdateTrustPolicy.h"
 #include "InstanceConfig.hpp"
 
 #include <charconv>
@@ -463,11 +464,11 @@ std::expected<int, std::string> models::InstanceConfig::DownloadRelease(curl_pro
                 published = true;
                 const auto displayPath = release.localTempFilePath.u8string();
                 spdlog::debug("tempFile = {}", std::string(displayPath.begin(), displayPath.end()));
-                return httplib::OK_200;
+                return web::HttpStatus::Ok;
             }
 
             const long status = transfer->httpCode;
-            if (status == httplib::NotFound_404)
+            if (status == web::HttpStatus::NotFound)
             {
                 failure = "HTTP 404: Not Found";
                 break;
@@ -475,7 +476,7 @@ std::expected<int, std::string> models::InstanceConfig::DownloadRelease(curl_pro
             if (transfer->transferCode == CURLE_UNSUPPORTED_PROTOCOL)
                 failure = curl_easy_strerror(transfer->transferCode);
             else if (status != 0 && status != 200 && status != 206)
-                failure = std::format("HTTP {}: {}", status, httplib::status_message(static_cast<int>(status)));
+                failure = std::format("HTTP {}: {}", status, web::HttpStatus::ReasonPhrase(status));
             else if (invalidResponse || transfer->transferCode == CURLE_OK)
                 failure = "Download returned an invalid or incomplete response";
             else
@@ -581,10 +582,10 @@ std::expected<void, models::UpdaterFailure> models::InstanceConfig::RequestUpdat
                 continue;
             }
 
-            if (result->httpCode != httplib::OK_200)
+            if (result->httpCode != web::HttpStatus::Ok)
             {
-                failure = std::format("HTTP {} {}", result->httpCode, httplib::status_message(static_cast<int>(result->httpCode)));
-                if (result->httpCode == httplib::NotFound_404) break;
+                failure = std::format("HTTP {} {}", result->httpCode, web::HttpStatus::ReasonPhrase(result->httpCode));
+                if (result->httpCode == web::HttpStatus::NotFound) break;
                 if (retries > 1) WaitBetweenAttempts();
                 continue;
             }
@@ -601,7 +602,7 @@ std::expected<void, models::UpdaterFailure> models::InstanceConfig::RequestUpdat
                 sigOpts.timeoutSecs = MAX_TIMEOUT_SECS;
                 sigOpts.maxBodyBytes = 16 * 1024;
                 const auto signature = web::HttpGet(*sidecar, sigOpts);
-                if (!signature || signature->httpCode != httplib::OK_200 || signature->body.empty())
+                if (!signature || signature->httpCode != web::HttpStatus::Ok || signature->body.empty())
                 {
                     failure = "Manifest signature (.minisig) could not be fetched. Update blocked because NV_MANIFEST_PUBLIC_KEY is configured.";
                     missingSignature = UpdaterFailure{NV_E_MANIFEST_SIGNATURE_INVALID, failure};
@@ -623,8 +624,8 @@ std::expected<void, models::UpdaterFailure> models::InstanceConfig::RequestUpdat
                     return util::CompareVersions(lhs.GetSemVersion(), rhs.GetSemVersion()) > 0;
                 });
 
-                const bool allowSignaturePolicyOverride =
-                    manifestSignatureVerified && !strictVerification && authority != Authority::Local;
+                const bool allowSignaturePolicyOverride = updatetrust::AllowsRemoteOverrides(
+                    manifestSignatureVerified, strictVerification, authority == Authority::Local);
                 for (auto& release : response.releases)
                 {
                     if (!web::IsAllowedDownloadUrl(release.downloadUrl, true))

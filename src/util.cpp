@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "Util.h"
 #include "Http.h"
+#include "WindowsCommandLine.h"
+#include <array>
 #include <Shlobj.h>
 #include <Msi.h>
 #pragma comment(lib, "msi.lib")
@@ -163,6 +165,9 @@ namespace util
 
     void toSemVerCompatible(std::string& s)
     {
+        static const std::regex fourPart(R"((\d*)\.(\d*)\.(\d*)\.(\d*))");
+        static const std::regex unseparatedPrerelease(R"(([a-zA-Z_]+)(\d+))");
+        static const std::regex leadingZeroes(R"(\b0*(\d+))");
         const auto notSemver = s;
         // v1.2.3 -> 1.2.3
         if (s.starts_with("v"))
@@ -172,12 +177,12 @@ namespace util
         // for 4 digit version we gonna cheat and convert it to a valid semantic version
         if (std::ranges::count_if(s, [](char c) { return c == '.'; }) > 2)
         {
-            s = std::regex_replace(s, std::regex(R"((\d*)\.(\d*)\.(\d*)\.(\d*))"), "$1.$2.$3+$4");
+            s = std::regex_replace(s, fourPart, "$1.$2.$3+$4");
         }
         // Convert traditional non-semver RC/alphas/betas to semver, e.g. `1.0.0-rc1` -> `1.0.0-rc.1`
-        s = std::regex_replace(s, std::regex(R"(([a-zA-Z_]+)(\d+))"), "$1.$2");
+        s = std::regex_replace(s, unseparatedPrerelease, "$1.$2");
         // Leading zeroes (e.g. in dates like 2024.08.28) aren't valid in semver
-        s = std::regex_replace(s, std::regex(R"(\b0*(\d+))"), "$1");
+        s = std::regex_replace(s, leadingZeroes, "$1");
 
         spdlog::debug("raw version `{}` -> semver string `{}`", notSemver, s);
     }
@@ -312,7 +317,7 @@ namespace winapi
     bool IsMsiExecErrorCode(DWORD errorCode)
     {
         // https://learn.microsoft.com/en-us/windows/win32/msi/error-codes
-        std::vector<DWORD> codes{ERROR_INVALID_DATA,
+        static constexpr auto codes = std::to_array<DWORD>({ERROR_INVALID_DATA,
                                  ERROR_INVALID_PARAMETER,
                                  ERROR_CALL_NOT_IMPLEMENTED,
                                  ERROR_APPHELP_BLOCK,
@@ -369,7 +374,7 @@ namespace winapi
                                  ERROR_INSTALL_SERVICE_SAFEBOOT,
                                  ERROR_ROLLBACK_DISABLED,
                                  ERROR_INSTALL_REJECTED,
-                                 ERROR_SUCCESS_REBOOT_REQUIRED};
+                                 ERROR_SUCCESS_REBOOT_REQUIRED});
 
         return std::ranges::find(codes, errorCode) != codes.end();
     }
@@ -758,33 +763,6 @@ namespace winapi
 
     std::string QuoteArg(const std::string& arg)
     {
-        std::string out;
-        out.reserve(arg.size() + 4);
-        out += '"';
-        size_t backslashes = 0;
-        for (const char c : arg)
-        {
-            if (c == '\\')
-            {
-                ++backslashes;
-            }
-            else if (c == '"')
-            {
-                // Double any preceding backslashes, then escape the quote.
-                out.append(backslashes * 2, '\\');
-                out += "\\\"";
-                backslashes = 0;
-            }
-            else
-            {
-                out.append(backslashes, '\\');
-                out += c;
-                backslashes = 0;
-            }
-        }
-        // Double trailing backslashes (they precede the closing quote).
-        out.append(backslashes * 2, '\\');
-        out += '"';
-        return out;
+        return QuoteWindowsArgument(std::string_view(arg));
     }
 }
