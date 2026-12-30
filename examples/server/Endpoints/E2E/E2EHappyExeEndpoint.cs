@@ -31,11 +31,11 @@ internal sealed class E2EHappyExeEndpoint : EndpointWithoutRequest
         if (string.IsNullOrEmpty(artifactsDir))
             ThrowError("E2E_ARTIFACTS_DIR is not set", 500);
 
-        string exePath = Path.Combine(artifactsDir, "setup.exe");
-        if (!File.Exists(exePath))
+        string? exePath = E2EGuard.FindArtifact(artifactsDir, "setup.exe");
+        if (exePath is null)
             ThrowError("E2E fixture 'setup.exe' not found in artifacts directory", 500);
 
-        string checksum = E2EGuard.ComputeSha256(exePath);
+        string checksum = await E2EGuard.ComputeSha256Async(exePath, ct);
         string baseUrl = E2EGuard.BaseUrl(HttpContext);
 
         UpdateResponse response = new()
@@ -61,7 +61,7 @@ internal sealed class E2EHappyExeEndpoint : EndpointWithoutRequest
                     },
                     ExitCode = new ExitCodeCheck
                     {
-                        SuccessCodes = { 0 }
+                        SuccessCodes = [0]
                     }
                 }
             }

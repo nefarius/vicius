@@ -10,20 +10,21 @@ namespace Nefarius.Vicius.Example.Server.Endpoints.E2E;
 /// </summary>
 internal static class E2EMsiPayloadManifest
 {
-    public static UpdateResponse Create(
+    public static async Task<UpdateResponse> CreateAsync(
         HttpContext http,
         string artifactFileName,
         string windowTitle,
         string releaseName,
-        bool expectSuccessfulInstall)
+        bool expectSuccessfulInstall,
+        CancellationToken ct)
     {
         string artifactsDir = E2EGuard.ArtifactsDir;
         if (string.IsNullOrEmpty(artifactsDir))
             throw new InvalidOperationException("E2E_ARTIFACTS_DIR is not set");
 
-        string artifactPath = Path.Combine(artifactsDir, artifactFileName);
-        if (!File.Exists(artifactPath))
-            throw new FileNotFoundException($"E2E fixture '{artifactFileName}' not found", artifactPath);
+        string? artifactPath = E2EGuard.FindArtifact(artifactsDir, artifactFileName);
+        if (artifactPath is null)
+            throw new FileNotFoundException($"E2E fixture '{artifactFileName}' not found", artifactFileName);
 
         string baseUrl = E2EGuard.BaseUrl(http);
         UpdateRelease release = new()
@@ -36,7 +37,7 @@ internal static class E2EMsiPayloadManifest
             Checksum = new ChecksumParameters
             {
                 ChecksumAlg = ChecksumAlgorithm.SHA256,
-                Checksum = E2EGuard.ComputeSha256(artifactPath)
+                Checksum = await E2EGuard.ComputeSha256Async(artifactPath, ct)
             }
         };
 
@@ -45,7 +46,7 @@ internal static class E2EMsiPayloadManifest
             release.LaunchArguments = "/qn /norestart";
             release.ExitCode = new ExitCodeCheck
             {
-                SuccessCodes = { 0 }
+                SuccessCodes = [0]
             };
         }
 
@@ -82,9 +83,9 @@ internal sealed class E2EMsiHtmlRejectedEndpoint : EndpointWithoutRequest
             return;
         }
 
-        await Send.OkAsync(E2EMsiPayloadManifest.Create(
+        await Send.OkAsync(await E2EMsiPayloadManifest.CreateAsync(
             HttpContext, "error-page.msi", "E2E MSI HTML Rejected",
-            "E2E HTML payload v2.0.0", expectSuccessfulInstall: false), ct);
+            "E2E HTML payload v2.0.0", expectSuccessfulInstall: false, ct), ct);
     }
 }
 
@@ -109,9 +110,9 @@ internal sealed class E2EMsiStubRejectedEndpoint : EndpointWithoutRequest
             return;
         }
 
-        await Send.OkAsync(E2EMsiPayloadManifest.Create(
+        await Send.OkAsync(await E2EMsiPayloadManifest.CreateAsync(
             HttpContext, "compound-stub.msi", "E2E MSI Stub Rejected",
-            "E2E compound stub v2.0.0", expectSuccessfulInstall: false), ct);
+            "E2E compound stub v2.0.0", expectSuccessfulInstall: false, ct), ct);
     }
 }
 
@@ -136,8 +137,8 @@ internal sealed class E2EMsiPayloadEndpoint : EndpointWithoutRequest
             return;
         }
 
-        await Send.OkAsync(E2EMsiPayloadManifest.Create(
+        await Send.OkAsync(await E2EMsiPayloadManifest.CreateAsync(
             HttpContext, "payload.msi", "E2E MSI Payload",
-            "E2E MSI Update v2.0.0", expectSuccessfulInstall: true), ct);
+            "E2E MSI Update v2.0.0", expectSuccessfulInstall: true, ct), ct);
     }
 }

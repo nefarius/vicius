@@ -61,7 +61,7 @@ internal sealed class ExitCodeMessageExampleEndpoint : EndpointWithoutRequest
                         // Code 0 is implicitly the default success; 3010 is promoted to success
                         // via the Messages map entry below (IsSuccess = true) so it doesn't need
                         // to be listed here explicitly — though listing both is also valid.
-                        SuccessCodes = { 0 },
+                        SuccessCodes = [0],
                         Messages = new Dictionary<string, ExitCodeMessage>
                         {
                             // 3010 = ERROR_SUCCESS_REBOOT_REQUIRED (MSI "success, reboot required")

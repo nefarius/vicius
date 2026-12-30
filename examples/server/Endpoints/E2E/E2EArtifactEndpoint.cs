@@ -1,5 +1,7 @@
 using FastEndpoints;
 
+using Nefarius.Vicius.Example.Server.Services;
+
 namespace Nefarius.Vicius.Example.Server.Endpoints.E2E;
 
 /// <summary>
@@ -27,18 +29,8 @@ internal sealed class E2EArtifactEndpoint(ILogger<E2EArtifactEndpoint> logger) :
         if (string.IsNullOrEmpty(artifactsDir))
             ThrowError("E2E_ARTIFACTS_DIR is not set", 500);
 
-        // Sanitize: reject separators, traversal sequences, and any rooted/drive-relative
-        // name (e.g. "C:evil") that would escape artifactsDir after Path.Combine.
-        if (req.Name.Contains('/') || req.Name.Contains('\\') || req.Name.Contains("..") ||
-            Path.IsPathRooted(req.Name))
-        {
-            await Send.NotFoundAsync(ct);
-            return;
-        }
-
-        string filePath = Path.Combine(artifactsDir, req.Name);
-
-        if (!File.Exists(filePath))
+        string? filePath = E2EGuard.FindArtifact(artifactsDir, req.Name);
+        if (filePath is null)
         {
             await Send.NotFoundAsync(ct);
             return;
@@ -50,9 +42,6 @@ internal sealed class E2EArtifactEndpoint(ILogger<E2EArtifactEndpoint> logger) :
             _ => "application/octet-stream"
         };
 
-        HttpContext.Response.ContentType = contentType;
-        HttpContext.Response.StatusCode = 200;
-
         // Async-shutdown lifecycle tests: an optional artificial delay before any bytes
         // are written keeps the updater's download task genuinely in flight, giving the
         // harness a wide, deterministic window to close the app mid-download.
@@ -60,11 +49,16 @@ internal sealed class E2EArtifactEndpoint(ILogger<E2EArtifactEndpoint> logger) :
         {
             if (req.Name == "payload.zip")
                 logger.LogInformation("E2E delayed payload download started");
-            await Task.Delay(req.DelayMs, ct);
+            await Task.Delay(Math.Min(req.DelayMs, 30_000), ct);
+            filePath = E2EGuard.FindArtifact(artifactsDir, req.Name);
+            if (filePath is null)
+            {
+                await Send.NotFoundAsync(ct);
+                return;
+            }
         }
 
-        await using FileStream fs = File.OpenRead(filePath);
-        await fs.CopyToAsync(HttpContext.Response.Body, ct);
+        await HttpContext.Response.WriteFileAsync(filePath, contentType, ct);
         if (req.Name == "updater_selfupdate.exe")
             logger.LogInformation("E2E self-update fixture delivered");
     }

@@ -1,4 +1,8 @@
+using System.Text;
+
 using FastEndpoints;
+
+using Nefarius.Vicius.Example.Server.Services;
 
 namespace Nefarius.Vicius.Example.Server.Endpoints.E2E;
 
@@ -35,8 +39,6 @@ internal sealed class E2EBlockPageEndpoint : EndpointWithoutRequest
             </html>
             """;
 
-        HttpContext.Response.ContentType = "text/html; charset=utf-8";
-        HttpContext.Response.StatusCode = 200;
-        await HttpContext.Response.WriteAsync(body, ct);
+        await HttpContext.Response.WriteBytesAsync(Encoding.UTF8.GetBytes(body), "text/html; charset=utf-8", ct);
     }
 }

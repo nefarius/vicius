@@ -89,14 +89,13 @@ internal sealed class DefaultDemoEndpoint(
         }
 
         // One snapshot (JSON + sidecar) so all aliases and both filenames serve the
-        // same bytes. PublishedAt is time-dependent, so caching is required for the
-        // sidecar to cover the exact served JSON. Concurrent misses share one build.
+        // same bytes. PublishedAt stays fixed across refreshes and replicas.
         const string cacheKey = "DefaultDemoUpdates";
         CachedManifest? cached = await ManifestSnapshotCache.GetOrCreateAsync(
             cache,
             cacheKey,
             CacheDuration,
-            () => Task.FromResult<CachedManifest?>(BuildSnapshot()));
+            () => Task.FromResult<CachedManifest?>(BuildSnapshot()), ct);
         if (cached is null)
         {
             await Send.NotFoundAsync(ct);
@@ -113,15 +112,11 @@ internal sealed class DefaultDemoEndpoint(
                 return;
             }
 
-            HttpContext.Response.ContentType = "application/octet-stream";
-            HttpContext.Response.StatusCode = 200;
-            await HttpContext.Response.Body.WriteAsync(cached.Minisig, ct);
+            await HttpContext.Response.WriteBytesAsync(cached.Minisig, "application/octet-stream", ct);
             return;
         }
 
-        HttpContext.Response.ContentType = "application/json";
-        HttpContext.Response.StatusCode = 200;
-        await HttpContext.Response.Body.WriteAsync(cached.Json, ct);
+        await HttpContext.Response.WriteBytesAsync(cached.Json, "application/json", ct);
     }
 
     private sealed record CachedManifest(byte[] Json, byte[]? Minisig);
@@ -145,10 +140,10 @@ internal sealed class DefaultDemoEndpoint(
                 ExitCode = new ExitCodeCheck
                 {
                     SuccessCodes =
-                    {
+                    [
                         0,    // regular success
                         3010  // success, reboot required
-                    }
+                    ]
                 }
             },
             Shared = new SharedConfig
@@ -200,7 +195,7 @@ internal sealed class DefaultDemoEndpoint(
                 new UpdateRelease
                 {
                     Name = "Vicius Demo Update v99.0.0",
-                    PublishedAt = DateTimeOffset.UtcNow.AddDays(-1),
+                    PublishedAt = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero),
                     Version = System.Version.Parse("99.0.0"),
                     // Rich Markdown exercises: H2 headings, long bullet list (vertical scrollbar),
                     // hyperlink, inline image.
@@ -262,10 +257,10 @@ internal sealed class DefaultDemoEndpoint(
                     ExitCode = new ExitCodeCheck
                     {
                         SuccessCodes =
-                        {
+                        [
                             0,    // regular success
                             3010  // success, reboot required (also covered by the message map below)
-                        },
+                        ],
                         // Demonstrates the exit-code message map: when the installer exits with
                         // 3010 (ERROR_SUCCESS_REBOOT_REQUIRED) the updater shows this notice
                         // instead of closing silently, and offers a help button.

@@ -84,10 +84,10 @@ internal sealed class FileSizeEndpoint : EndpointWithoutRequest
                     ExitCode = new ExitCodeCheck
                     {
                         SuccessCodes =
-                        {
+                        [
                             0, // regular success
                             3010 // success, but reboot required
-                        }
+                        ]
                     }
                 }
             }

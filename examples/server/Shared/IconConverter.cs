@@ -32,9 +32,9 @@ internal static class IconConverter
 
         // ICONDIRENTRY bWidth/bHeight are single bytes where 0 encodes exactly 256.
         // Values above 256 cannot be represented without truncation, so reject them explicitly.
-        if (width > 256 || height > 256)
+        if (width is 0 or > 256 || height is 0 or > 256)
             throw new ArgumentException(
-                $"PNG dimensions {width}x{height} exceed the maximum ICO entry size of 256x256.", nameof(png));
+                $"PNG dimensions {width}x{height} are outside the ICO entry range of 1–256 pixels.", nameof(png));
 
         // ICO file layout
         // ───────────────
@@ -46,7 +46,7 @@ internal static class IconConverter
         const int iconEntrySize = 16;
         const int imageOffset  = iconDirSize + iconEntrySize; // 22
 
-        var ico = new byte[imageOffset + png.Length];
+        var ico = new byte[checked(imageOffset + png.Length)];
         var span = ico.AsSpan();
 
         // ICONDIR
@@ -70,10 +70,10 @@ internal static class IconConverter
     }
 
     /// <summary>Reads width and height from the PNG IHDR chunk (big-endian uint32 at offsets 16 and 20).</summary>
-    private static (int width, int height) ReadPngDimensions(byte[] png)
+    private static (uint width, uint height) ReadPngDimensions(byte[] png)
     {
-        // PNG signature: 8 bytes, then IHDR chunk: 4-byte length + 4-byte "IHDR" + 4-byte W + 4-byte H
-        const int minLength = 24;
+        // PNG signature, then a complete IHDR chunk (length, type, 13-byte data and CRC).
+        const int minLength = 33;
         if (png.Length < minLength)
             throw new ArgumentException("Buffer is too small to be a valid PNG.", nameof(png));
 
@@ -82,8 +82,12 @@ internal static class IconConverter
         if (!png.AsSpan(0, 8).SequenceEqual(magic))
             throw new ArgumentException("Data does not start with a valid PNG signature.", nameof(png));
 
-        var width  = (int)BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(16, 4));
-        var height = (int)BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(20, 4));
+        if (BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(8, 4)) != 13 ||
+            !png.AsSpan(12, 4).SequenceEqual("IHDR"u8))
+            throw new ArgumentException("PNG does not start with a valid IHDR chunk.", nameof(png));
+
+        uint width = BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(16, 4));
+        uint height = BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(20, 4));
         return (width, height);
     }
 }

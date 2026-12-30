@@ -1,5 +1,7 @@
 using FastEndpoints;
 
+using Nefarius.Vicius.Example.Server.Services;
+
 namespace Nefarius.Vicius.Example.Server.Endpoints.E2E;
 
 /// <summary>
@@ -49,27 +51,24 @@ internal sealed class E2ESignedManifestEndpoint : Endpoint<E2ESignedManifestRequ
         // Both SignedManifest and TamperedManifest requests are handled here.
         // For the .minisig sidecar of TamperedManifest we intentionally serve
         // the ORIGINAL signature so verification fails against the tampered body.
-        string filePath = (req.Product, isMinisig) switch
+        string? filePath = (req.Product, isMinisig) switch
         {
-            ("SignedManifest", false) => Path.Combine(artifactsDir, "SignedManifest", "updates.json"),
-            ("SignedManifest", true) => Path.Combine(artifactsDir, "SignedManifest", "updates.json.minisig"),
-            ("TamperedManifest", false) => Path.Combine(artifactsDir, "TamperedManifest", "updates.json"),
+            ("SignedManifest", false) => E2EGuard.FindArtifact(artifactsDir, "SignedManifest", "updates.json"),
+            ("SignedManifest", true) => E2EGuard.FindArtifact(artifactsDir, "SignedManifest", "updates.json.minisig"),
+            ("TamperedManifest", false) => E2EGuard.FindArtifact(artifactsDir, "TamperedManifest", "updates.json"),
             // Serve the VALID signature against the TAMPERED body → verification fails
-            ("TamperedManifest", true) => Path.Combine(artifactsDir, "SignedManifest", "updates.json.minisig"),
-            _ => string.Empty
+            ("TamperedManifest", true) => E2EGuard.FindArtifact(artifactsDir, "SignedManifest", "updates.json.minisig"),
+            _ => null
         };
 
-        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+        if (filePath is null)
         {
             await Send.NotFoundAsync(ct);
             return;
         }
 
         string contentType = isMinisig ? "application/octet-stream" : "application/json";
-        HttpContext.Response.ContentType = contentType;
-        HttpContext.Response.StatusCode = 200;
-        await using FileStream fs = File.OpenRead(filePath);
-        await fs.CopyToAsync(HttpContext.Response.Body, ct);
+        await HttpContext.Response.WriteFileAsync(filePath, contentType, ct);
     }
 }
 

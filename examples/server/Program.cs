@@ -1,13 +1,18 @@
-using System.Text.Json.Serialization;
+using System.Threading.RateLimiting;
 
 using FastEndpoints;
 using FastEndpoints.Swagger;
 
+using Microsoft.AspNetCore.RateLimiting;
+
 using Minisign;
 
 using Nefarius.Utilities.AspNetCore;
-using Nefarius.Vicius.Abstractions.Converters;
+using Nefarius.Vicius.Example.Server.Endpoints.E2E;
 using Nefarius.Vicius.Example.Server.Services;
+
+using Octokit;
+using Octokit.Internal;
 
 // ── One-off CLI modes for E2E tooling (no web server started) ────────────────
 //
@@ -25,11 +30,9 @@ using Nefarius.Vicius.Example.Server.Services;
 if (args.Length >= 2 && args[0] == "e2e-keygen")
 {
     string outDir = args[1];
-    string password = Environment.GetEnvironmentVariable("E2E_MINISIGN_PASSWORD")
-                      ?? throw new InvalidOperationException("E2E_MINISIGN_PASSWORD is not set.");
+    string password = GetE2EPassword();
 
-    Directory.CreateDirectory(outDir);
-    Core.GenerateKeyPair(password, writeOutputFiles: true, outputFolder: outDir, keyPairFileName: "e2e");
+    MinisignManifestSigner.GenerateE2EKeyPair(outDir, password);
 
     // The .pub file written by minisign-net has two lines:
     //   untrusted comment: ...
@@ -45,11 +48,10 @@ if (args.Length >= 2 && args[0] == "e2e-sign")
     string manifestPath = args[1];
     string secKeyPath = Environment.GetEnvironmentVariable("E2E_MINISIGN_SECKEY")
                         ?? throw new InvalidOperationException("E2E_MINISIGN_SECKEY is not set.");
-    string password = Environment.GetEnvironmentVariable("E2E_MINISIGN_PASSWORD")
-                      ?? throw new InvalidOperationException("E2E_MINISIGN_PASSWORD is not set.");
+    string password = GetE2EPassword();
 
     var key = Core.LoadPrivateKeyFromFile(secKeyPath, password);
-    Core.SignHashed(manifestPath, key);
+    MinisignManifestSigner.SignFile(manifestPath, key);
     Console.WriteLine($"Signed: {manifestPath}.minisig");
     return 0;
 }
@@ -57,13 +59,17 @@ if (args.Length >= 2 && args[0] == "e2e-sign")
 // ── Normal web-server startup ─────────────────────────────────────────────────
 
 WebApplicationBuilder bld = WebApplication.CreateBuilder(args).Setup();
-bld.Services.AddFastEndpoints().SwaggerDocument(o =>
+bld.Services.AddFastEndpoints(o =>
 {
-    // you will not need this but it is nice to have a summary
-    o.DocumentSettings = s =>
+    bool e2eEnabled = E2EGuard.IsEnabled;
+    o.Filter = type => e2eEnabled || type.Namespace != typeof(E2EGuard).Namespace;
+});
+
+bool swaggerEnabled = bld.Environment.IsDevelopment() || bld.Configuration.GetValue<bool>("Swagger:Enabled");
+if (swaggerEnabled)
+{
+    bld.Services.SwaggerDocument(o =>
     {
-        s.Title = "vīcĭus updater API";
-        s.Version = "v1";
         o.AutoTagPathSegmentIndex = 0;
         o.TagDescriptions = t =>
         {
@@ -71,25 +77,65 @@ bld.Services.AddFastEndpoints().SwaggerDocument(o =>
             t["Examples"] = "Example update configurations";
             t["Production"] = "Real-world product update configurations";
         };
-    };
+        o.DocumentSettings = s =>
+        {
+            s.Title = "vīcĭus updater API";
+            s.Version = "v1";
+        };
+    });
+}
+
+bld.Services.AddProblemDetails();
+bld.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
+        RateLimitPartition.GetFixedWindowLimiter(ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 240,
+                Window = TimeSpan.FromMinutes(1)
+            }));
 });
 
-bld.Services.AddMemoryCache();
+bld.Services.AddMemoryCache(options => options.SizeLimit = 256);
+bld.Services.AddSingleton(_ => new HttpClientAdapter(() => new SocketsHttpHandler
+{
+    AllowAutoRedirect = false,
+    PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+}));
+bld.Services.AddSingleton<IGitHubClient>(sp =>
+    GitHubApiService.CreateClient(sp.GetRequiredService<HttpClientAdapter>(), sp.GetRequiredService<IConfiguration>()));
 bld.Services.AddSingleton<IGitHubApiService, GitHubApiService>();
 bld.Services.AddSingleton<MinisignManifestSigner>();
 
 WebApplication app = bld.Build().Setup();
 
-// alter serializer settings to be compatible with the client-expected schema
-app.UseFastEndpoints(c =>
+app.Use(async (ctx, next) =>
 {
-    // the client can handle missing fields that are optional, no need to transmit null values
-    c.Serializer.Options.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
-    // we exchange timestamps as ISO 8601 string (UTC)
-    c.Serializer.Options.Converters.Add(new DateTimeOffsetConverter());
-    // we use the enum value names (strings) instead of numerical values
-    c.Serializer.Options.Converters.Add(new JsonStringEnumConverter());
-}).UseSwaggerGen();
+    ctx.Response.OnStarting(() =>
+    {
+        ctx.Response.Headers.XContentTypeOptions = "nosniff";
+        return Task.CompletedTask;
+    });
+    await next(ctx);
+});
+app.UseExceptionHandler(new ExceptionHandlerOptions
+{
+    StatusCodeSelector = error => error is BadHttpRequestException badRequest
+        ? badRequest.StatusCode
+        : StatusCodes.Status500InternalServerError
+});
+app.UseRouting();
+app.UseRateLimiter();
+app.UseFastEndpoints(c => ManifestJson.Configure(c.Serializer.Options));
+if (swaggerEnabled)
+    app.UseSwaggerGen();
 
 app.Run();
 return 0;
+
+static string GetE2EPassword() =>
+    Environment.GetEnvironmentVariable("E2E_MINISIGN_PASSWORD") is { Length: > 0 } password
+        ? password
+        : throw new InvalidOperationException("E2E_MINISIGN_PASSWORD must not be empty.");

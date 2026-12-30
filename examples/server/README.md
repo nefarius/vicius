@@ -61,7 +61,12 @@ To build locally from the repository root:
 
 ```PowerShell
 docker build -f examples/server/Dockerfile -t containinger/vicius-server:latest .
+docker run --rm -p 8080:8080 containinger/vicius-server:latest
 ```
+
+The container listens on port `8080` as a non-root user and writes logs under
+`/app/logs`. Swagger is available in Development, or with `Swagger__Enabled=true`.
+Requests are limited to 240 per minute per client IP.
 
 ---
 
@@ -87,8 +92,9 @@ fetch `updates.json` and never look at the sidecar.
 | `GET api/nefarius/BthPS3/updates.json` | Latest BthPS3 manifest (same JSON schema as before) |
 | `GET api/nefarius/BthPS3/updates.json.minisig` | Ed25519 sidecar over those exact bytes; **404** if the signer is not configured |
 
-Both routes honor `X-Vicius-OS-Architecture` (default `x64`) so each arch gets
-a matching json+minisig pair. Old BthPS3 clients that know nothing about
+Both routes honor `X-Vicius-OS-Architecture` (`x64`, `arm64`, or `x86`; omitted
+defaults to `x64`) so each architecture gets a matching JSON and minisig pair.
+Unsupported values return **404**. Old BthPS3 clients that know nothing about
 signatures continue to consume `updates.json` unchanged.
 
 ### Production: DsHidMini
@@ -139,8 +145,13 @@ dotnet examples/server/bin/Release/net10.0/server.dll e2e-sign <manifestPath>
 
 ### Runtime dynamic signing endpoint
 
-When `E2E_MINISIGN_SECKEY` and `E2E_MINISIGN_PASSWORD` are set, two additional
-E2E routes are available under the `e2eSigDyn` manufacturer prefix:
+E2E routes are registered only when `VICIUS_E2E=1` at startup. Set
+`E2E_ARTIFACTS_DIR` to the test-owned fixture directory. Generated manifest
+URLs use the loopback request origin by default; set `E2E_BASE_URL` to an
+explicit HTTP(S) origin for a non-loopback test host.
+
+When `E2E_MINISIGN_SECKEY` and `E2E_MINISIGN_PASSWORD` are also set, these
+dynamic signing routes are available under the `e2eSigDyn` manufacturer prefix:
 
 | Route | Description |
 |---|---|

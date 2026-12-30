@@ -1,4 +1,7 @@
-﻿using FastEndpoints;
+﻿using System.Text.Json;
+using FastEndpoints;
+
+using Microsoft.Extensions.Caching.Memory;
 
 using Nefarius.Vicius.Abstractions.Models;
 using Nefarius.Vicius.Example.Server.Services;
@@ -10,7 +13,8 @@ namespace Nefarius.Vicius.Example.Server.Endpoints.Products;
 /// <summary>
 ///     Crafts update configuration for <a href="https://github.com/nefarius/HidHide">HidHide</a>.
 /// </summary>
-internal sealed class HidHideUpdatesEndpoint(IGitHubApiService githubApiService) : EndpointWithoutRequest
+internal sealed class HidHideUpdatesEndpoint(IGitHubApiService githubApiService, IMemoryCache cache,
+    ILogger<HidHideUpdatesEndpoint> logger) : EndpointWithoutRequest
 {
     public override void Configure()
     {
@@ -21,20 +25,32 @@ internal sealed class HidHideUpdatesEndpoint(IGitHubApiService githubApiService)
 
     public override async Task HandleAsync(CancellationToken ct)
     {
-        Release? release = await githubApiService.GetLatestRelease("nefarius", "HidHide");
-
-        if (release is null)
+        byte[]? snapshot = await ManifestSnapshotCache.GetOrCreateAsync(
+            cache, "HidHideUpdates", TimeSpan.FromHours(1), TryBuildSnapshotAsync, ct);
+        if (snapshot is null)
         {
             await Send.NotFoundAsync(ct);
             return;
         }
 
-        ReleaseAsset? asset = release.Assets.FirstOrDefault();
+        await HttpContext.Response.WriteBytesAsync(snapshot, "application/json", ct);
+    }
+
+    private async Task<byte[]?> TryBuildSnapshotAsync()
+    {
+        Release? release = await githubApiService.GetLatestRelease("nefarius", "HidHide");
+        if (release is null)
+            return null;
+
+        ReleaseAsset? asset = release.Assets.FirstOrDefault(ReleaseAssets.IsInstaller);
 
         if (asset is null)
+            return null;
+
+        if (!System.Version.TryParse(release.TagName.TrimStart('v', 'V'), out Version? version))
         {
-            await Send.NotFoundAsync(ct);
-            return;
+            logger.LogWarning("Skipping HidHide release {ReleaseId} with invalid tag {Tag}", release.Id, release.TagName);
+            return null;
         }
 
         UpdateResponse response = new()
@@ -59,24 +75,19 @@ internal sealed class HidHideUpdatesEndpoint(IGitHubApiService githubApiService)
                 {
                     Name = release.Name,
                     PublishedAt = release.CreatedAt,
-                    Version = System.Version.Parse(release.TagName.Replace("v", string.Empty)),
+                    Version = version,
                     Summary = ReleaseSummaryFormatter.Format(release.Body),
                     DownloadUrl = asset.BrowserDownloadUrl,
                     DownloadSize = asset.Size,
                     LaunchArguments = "/exebasicui /qb",
                     ExitCode = new ExitCodeCheck
                     {
-                        SuccessCodes =
-                        {
-                            0, // regular success
-                            3010, // success, but reboot required
-                            1641 // The requested operation completed successfully. The system will be restarted so the changes can take effect.
-                        }
+                        SuccessCodes = [0, 3010, 1641] // Regular success, reboot required, or restart initiated.
                     }
                 }
             }
         };
 
-        await Send.OkAsync(response, ct);
+        return JsonSerializer.SerializeToUtf8Bytes(response, ManifestJson.SerializerOptions);
     }
 }

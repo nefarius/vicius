@@ -19,9 +19,10 @@ internal static class ManifestSnapshotCache
         IMemoryCache cache,
         string key,
         TimeSpan duration,
-        Func<Task<T?>> factory)
+        Func<Task<T?>> factory,
+        CancellationToken cancellationToken = default)
         where T : class =>
-        Gate<T>.GetOrCreateAsync(cache, key, duration, factory);
+        Gate<T>.GetOrCreateAsync(cache, key, duration, factory, cancellationToken);
 
     private readonly record struct InflightKey(IMemoryCache Cache, string Key);
 
@@ -45,28 +46,32 @@ internal static class ManifestSnapshotCache
             IMemoryCache cache,
             string key,
             TimeSpan duration,
-            Func<Task<T?>> factory)
+            Func<Task<T?>> factory,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (cache.TryGetValue(key, out T? cached) && cached is not null)
                 return cached;
 
             InflightKey inflightKey = new(cache, key);
-            Lazy<Task<T?>> lazy = Inflight.GetOrAdd(
-                inflightKey,
-                _ => new Lazy<Task<T?>>(
-                    () => CreateAsync(cache, key, duration, factory),
-                    LazyThreadSafetyMode.ExecutionAndPublication));
+            Lazy<Task<T?>>? candidate = null;
+            candidate = new(
+                async () =>
+                {
+                    try
+                    {
+                        return await CreateAsync(cache, key, duration, factory).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        Inflight.TryRemove(new KeyValuePair<InflightKey, Lazy<Task<T?>>>(inflightKey, candidate!));
+                    }
+                },
+                LazyThreadSafetyMode.ExecutionAndPublication);
 
-            try
-            {
-                return await lazy.Value.ConfigureAwait(false);
-            }
-            finally
-            {
-                // Drop this in-flight slot so a later miss (or a failed attempt) can retry.
-                // Compare-remove so a newer Lazy for the same key is not discarded.
-                Inflight.TryRemove(new KeyValuePair<InflightKey, Lazy<Task<T?>>>(inflightKey, lazy));
-            }
+            // Cancel the caller's wait, not the shared operation or its in-flight slot.
+            return await Inflight.GetOrAdd(inflightKey, candidate).Value
+                .WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
         private static async Task<T?> CreateAsync(
@@ -85,7 +90,8 @@ internal static class ManifestSnapshotCache
             {
                 cache.Set(key, value, new MemoryCacheEntryOptions
                 {
-                    AbsoluteExpirationRelativeToNow = duration
+                    AbsoluteExpirationRelativeToNow = duration,
+                    Size = 1
                 });
             }
 
