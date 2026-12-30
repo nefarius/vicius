@@ -38,7 +38,9 @@ public sealed class DefaultDemoEndpointTests : IClassFixture<ServerFactory>
         Assert.Equal(TimeSpan.FromHours(1), response.Headers.CacheControl?.MaxAge);
         Assert.NotNull(manifest);
         Assert.Equal("Vicius Demo Product", manifest.Shared?.ProductName);
-        Assert.Equal(new Version(99, 0, 0), Assert.Single(manifest.Releases).Version);
+        UpdateRelease release = Assert.Single(manifest.Releases);
+        Assert.Equal(new Version(99, 0, 0), release.Version);
+        Assert.Equal(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero), release.PublishedAt);
     }
 
     [Fact]
@@ -75,6 +77,16 @@ public sealed class DefaultDemoEndpointTests : IClassFixture<ServerFactory>
         Assert.Equal(HttpStatusCode.OK, responses[0].StatusCode);
         Assert.Equal(HttpStatusCode.OK, responses[1].StatusCode);
         Assert.Equal(firstBytes, secondBytes);
+    }
+
+    [Fact]
+    public async Task Rebuilding_the_demo_snapshot_preserves_its_bytes()
+    {
+        byte[] first = await _client.GetByteArrayAsync("/api/demo/Showcase/updates.json");
+        if (_factory.Services.GetRequiredService<IMemoryCache>() is MemoryCache memoryCache)
+            memoryCache.Clear();
+
+        Assert.Equal(first, await _client.GetByteArrayAsync("/api/demo/Showcase/updates.json"));
     }
 
     [Theory]

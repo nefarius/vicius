@@ -33,7 +33,7 @@ namespace util
      * \param bytes Size in bytes, or empty when the server omitted downloadSize.
      * \return A concise B/KB/MB/GB string, or an em dash when the size is unknown.
      */
-    [[nodiscard]] std::string FormatByteSize(const std::optional<size_t>& bytes);
+    [[nodiscard]] std::string FormatByteSize(const std::optional<uint64_t>& bytes);
 
     /**
      * \brief Extracts a YYYY-MM-DD prefix from an ISO-8601 timestamp.

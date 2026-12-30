@@ -53,6 +53,7 @@ internal sealed class BthPS3UpdatesEndpoint(
 
     public override async Task HandleAsync(BthPS3UpdatesEndpointRequest req, CancellationToken ct)
     {
+        HttpContext.Response.Headers.Append("Vary", "X-Vicius-OS-Architecture");
         bool isManifest = req.Filename == "updates.json";
         bool isMinisig = req.Filename == "updates.json.minisig";
 
@@ -68,26 +69,24 @@ internal sealed class BthPS3UpdatesEndpoint(
             return;
         }
 
-        string arch = string.IsNullOrWhiteSpace(req.OsArchitecture)
+        string arch = !HttpContext.Request.Headers.TryGetValue("X-Vicius-OS-Architecture", out var header)
             ? "x64"
-            : req.OsArchitecture.Trim().ToLowerInvariant();
+            : header.ToString().Trim().ToLowerInvariant();
+        if (arch is not ("x64" or "arm64" or "x86"))
+        {
+            await Send.NotFoundAsync(ct);
+            return;
+        }
 
         // One snapshot per architecture (JSON + sidecar) so both routes serve the same
         // bytes, including in Development and across a GitHub cache refresh.
         string cacheKey = $"BthPS3Updates:{arch}";
-        if (!cache.TryGetValue(cacheKey, out CachedManifest? cached) || cached is null)
+        CachedManifest? cached = await ManifestSnapshotCache.GetOrCreateAsync(
+            cache, cacheKey, CacheDuration, () => TryBuildSnapshotAsync(arch), ct);
+        if (cached is null)
         {
-            cached = await TryBuildSnapshotAsync(arch);
-            if (cached is null)
-            {
-                await Send.NotFoundAsync(ct);
-                return;
-            }
-
-            cache.Set(cacheKey, cached, new MemoryCacheEntryOptions
-            {
-                AbsoluteExpirationRelativeToNow = CacheDuration
-            });
+            await Send.NotFoundAsync(ct);
+            return;
         }
 
         HttpContext.Response.Headers.CacheControl = "public, max-age=3600";
@@ -100,15 +99,11 @@ internal sealed class BthPS3UpdatesEndpoint(
                 return;
             }
 
-            HttpContext.Response.ContentType = "application/octet-stream";
-            HttpContext.Response.StatusCode = 200;
-            await HttpContext.Response.Body.WriteAsync(cached.Minisig, ct);
+            await HttpContext.Response.WriteBytesAsync(cached.Minisig, "application/octet-stream", ct);
             return;
         }
 
-        HttpContext.Response.ContentType = "application/json";
-        HttpContext.Response.StatusCode = 200;
-        await HttpContext.Response.Body.WriteAsync(cached.Json, ct);
+        await HttpContext.Response.WriteBytesAsync(cached.Json, "application/json", ct);
     }
 
     private sealed record CachedManifest(byte[] Json, byte[]? Minisig);
@@ -120,8 +115,8 @@ internal sealed class BthPS3UpdatesEndpoint(
             return null;
 
         ReleaseAsset? asset =
-            release.Assets.FirstOrDefault(a =>
-                a.Name.Contains(arch, StringComparison.InvariantCultureIgnoreCase));
+            release.Assets.FirstOrDefault(a => ReleaseAssets.IsInstaller(a) &&
+                a.Name.Contains(arch, StringComparison.OrdinalIgnoreCase));
         if (asset is null)
             return null;
 
@@ -172,11 +167,7 @@ internal sealed class BthPS3UpdatesEndpoint(
                                       """,
                     ExitCode = new ExitCodeCheck
                     {
-                        SuccessCodes =
-                        {
-                            0, // regular success
-                            3010 // success, but reboot required
-                        }
+                        SuccessCodes = [0, 3010] // Regular success or reboot required.
                     }
                 }
             }

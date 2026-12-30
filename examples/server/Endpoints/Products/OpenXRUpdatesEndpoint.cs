@@ -1,7 +1,10 @@
 ﻿using System.Diagnostics.CodeAnalysis;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 using FastEndpoints;
+
+using Microsoft.Extensions.Caching.Memory;
 
 using Nefarius.Vicius.Abstractions.Models;
 using Nefarius.Vicius.Example.Server.Services;
@@ -17,6 +20,7 @@ namespace Nefarius.Vicius.Example.Server.Endpoints.Products;
 [SuppressMessage("ReSharper", "InconsistentNaming")]
 internal sealed partial class OpenXRUpdatesEndpoint(
     IGitHubApiService githubApiService,
+    IMemoryCache cache,
     ILogger<OpenXRUpdatesEndpoint> logger) : EndpointWithoutRequest
 {
     /// <summary>
@@ -34,13 +38,22 @@ internal sealed partial class OpenXRUpdatesEndpoint(
 
     public override async Task HandleAsync(CancellationToken ct)
     {
-        IEnumerable<Release>? releases = await githubApiService.GetAllReleases("fredemmott", "OpenXR-API-Layers-GUI");
-
-        if (releases is null)
+        byte[]? snapshot = await ManifestSnapshotCache.GetOrCreateAsync(
+            cache, "OpenXRUpdates", TimeSpan.FromHours(1), TryBuildSnapshotAsync, ct);
+        if (snapshot is null)
         {
             await Send.NotFoundAsync(ct);
             return;
         }
+
+        await HttpContext.Response.WriteBytesAsync(snapshot, "application/json", ct);
+    }
+
+    private async Task<byte[]?> TryBuildSnapshotAsync()
+    {
+        IEnumerable<Release>? releases = await githubApiService.GetAllReleases("fredemmott", "OpenXR-API-Layers-GUI");
+        if (releases is null)
+            return null;
 
         UpdateResponse response = new()
         {
@@ -53,11 +66,11 @@ internal sealed partial class OpenXRUpdatesEndpoint(
             Releases = releases
                 .Select(release =>
                 {
-                    ReleaseAsset? asset = release.Assets.FirstOrDefault();
+                    ReleaseAsset? asset = release.Assets.FirstOrDefault(ReleaseAssets.IsInstaller);
 
                     if (asset is null)
                     {
-                        logger.LogWarning("Release {Release} has no assets, skipping", release);
+                        logger.LogWarning("OpenXR release {ReleaseId} has no installer assets, skipping", release.Id);
                         return null;
                     }
 
@@ -65,8 +78,8 @@ internal sealed partial class OpenXRUpdatesEndpoint(
 
                     if (!System.Version.TryParse(strippedTag, out Version? version))
                     {
-                        logger.LogWarning("Failed to parse version from tag {Tag} for release {Release}, skipping",
-                            release.TagName, release);
+                        logger.LogWarning("Failed to parse version from tag {Tag} for OpenXR release {ReleaseId}, skipping",
+                            release.TagName, release.Id);
                         return null;
                     }
 
@@ -86,6 +99,6 @@ internal sealed partial class OpenXRUpdatesEndpoint(
                 .ToList()
         };
 
-        await Send.OkAsync(response, ct);
+        return JsonSerializer.SerializeToUtf8Bytes(response, ManifestJson.SerializerOptions);
     }
 }

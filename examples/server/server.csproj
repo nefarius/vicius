@@ -20,6 +20,8 @@
         <ProjectReference Include="..\..\abstractions\src\Nefarius.Vicius.Abstractions.csproj" />
         <PackageReference Include="NJsonSchema.CodeGeneration" Version="11.6.1" />
         <PackageReference Include="Octokit" Version="14.0.0" />
+        <!-- Override the vulnerable transitive version from NSwag (GHSA-r5w3-c3gf-w53h). -->
+        <PackageReference Include="YamlDotNet" Version="18.1.2" />
     </ItemGroup>
 
     <ItemGroup>

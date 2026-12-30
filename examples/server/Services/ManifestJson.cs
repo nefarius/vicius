@@ -13,14 +13,19 @@ namespace Nefarius.Vicius.Example.Server.Services;
 /// </summary>
 internal static class ManifestJson
 {
-    internal static readonly JsonSerializerOptions SerializerOptions = new()
+    internal static readonly JsonSerializerOptions SerializerOptions = Create();
+
+    private static JsonSerializerOptions Create()
     {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        Converters =
-        {
-            new DateTimeOffsetConverter(),
-            new JsonStringEnumConverter()
-        }
-    };
+        JsonSerializerOptions options = new(JsonSerializerDefaults.Web);
+        Configure(options);
+        return options;
+    }
+
+    internal static void Configure(JsonSerializerOptions options)
+    {
+        options.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
+        options.Converters.Add(new DateTimeOffsetConverter());
+        options.Converters.Add(new JsonStringEnumConverter());
+    }
 }

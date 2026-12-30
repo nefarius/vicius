@@ -1,13 +1,15 @@
 #pragma once
 
+namespace models { class InstanceConfig; }
 
 namespace markdown
 {
-    void RenderChangelog(const std::string& markdown);
+    // config must outlive the renderer's asynchronous requests (see Shutdown).
+    void RenderChangelog(const std::string& markdown, const models::InstanceConfig& config);
 
     /**
-     * \brief Stops accepting new changelog image downloads and blocks until any in-flight
-     *        download finishes.
+     * \brief Stops accepting new changelog image downloads, cancels transfers, and waits
+     *        for in-flight workers to finish.
      *
      * Must be called before curlpp::terminate() and D3D device teardown: the changelog
      * renderer keeps its image-download tasks in a function-local static object that

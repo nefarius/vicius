@@ -29,6 +29,7 @@
 #include "md4c.h"
 #include "imgui.h"
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct imgui_md
@@ -88,15 +89,13 @@ protected:
 		ImVec4	col_border;
 	};
 
-	//use m_href to identify image
-	virtual bool get_image(image_info& nfo) const;
+	virtual bool get_image(image_info& nfo);
 
 	virtual ImFont* get_font() const;
 	virtual ImVec4 get_color() const;
 
 
-	//url == m_href
-	virtual void open_url() const;
+	virtual void open_url(std::string_view url) const;
 
 	//returns true if the term has been processed
 	virtual bool render_entity(const char* str, const char* str_end);
@@ -113,7 +112,8 @@ protected:
 	////////////////////////////////////////////////////////////////////////////
 
 	//current state
-	std::string m_href;//empty if no link/image
+	std::string m_href;//empty if no link
+	std::string m_img_href;
 
 	bool m_is_underline=false;
 	bool m_is_strikethrough = false;
@@ -121,7 +121,6 @@ protected:
 	bool m_is_strong = false;
 	bool m_is_table_header = false;
 	bool m_is_table_body = false;
-	bool m_is_image = false;
 	bool m_is_code = false;
 	unsigned m_hlevel=0;//0 - no heading
 	
@@ -140,7 +139,9 @@ private:
 	static void line(ImColor c, bool under);
 
 	//table state
-	int m_table_next_column = 0;
+	size_t m_table_next_column = 0;
+	float m_table_start_x = 0.0f;
+	float m_table_cell_indent = 0.0f;
 	ImVec2 m_table_last_pos;
 	std::vector<float> m_table_col_pos;
 	std::vector<float> m_table_row_pos;
@@ -155,6 +156,8 @@ private:
 	std::vector<list_info> m_list_stack;
 
 	std::vector<std::string> m_div_stack;
+	unsigned m_image_depth = 0;
+	int m_next_image_id = 0;
 
 	MD_PARSER m_md;
 };

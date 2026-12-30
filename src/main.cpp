@@ -7,8 +7,10 @@
 #include "SingleInstance.h"
 
 #include <curlpp/cURLpp.hpp>
+#include <winrt/base.h>
 
 #include <cstdlib>
+#include <utility>
 
 
 //
@@ -26,13 +28,14 @@ extern ImFont* G_Font_H2;
 extern ImFont* G_Font_H3;
 
 // Data
-ID3D11Device* g_pd3dDevice = nullptr;
-static ID3D11DeviceContext* g_pd3dDeviceContext = nullptr;
-static IDXGISwapChain* g_pSwapChain = nullptr;
+winrt::com_ptr<ID3D11Device> g_pd3dDevice;
+static winrt::com_ptr<ID3D11DeviceContext> g_pd3dDeviceContext;
+static winrt::com_ptr<IDXGISwapChain> g_pSwapChain;
 static bool g_SwapChainOccluded = false;
 static bool g_Minimized = false;
 static UINT g_ResizeWidth = 0, g_ResizeHeight = 0;
-static ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
+static winrt::com_ptr<ID3D11RenderTargetView> g_mainRenderTargetView;
+static bool g_Dx11BackendInitialized = false;
 
 // Set by ui::IndeterminateProgressBar / the download ProgressBar; cleared at frame start.
 bool g_AnimationActive = false;
@@ -43,8 +46,9 @@ static int g_FramesToRender = 3;
 // Forward declarations of helper functions
 bool CreateDeviceD3D(HWND hWnd);
 void CleanupDeviceD3D();
-void CreateRenderTarget();
+HRESULT CreateRenderTarget();
 void CleanupRenderTarget();
+void ShutdownDx11Backend();
 bool RecreateDeviceD3D(HWND hWnd);
 bool HandleDeviceLost(HWND hWnd, HRESULT hr);
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -141,9 +145,8 @@ static WaitResult WakeableWait(int seconds)
 
 // DPI resizing
 float g_scaleFactor = 1.0;
-float g_scaledWidth;
-float g_scaledHeight;
-static HINSTANCE g_hInstance = nullptr;
+static std::optional<float> g_PendingDpiScale;
+static bool g_PendingStyleUpdate = false;
 
 // Active UI theme (dark / light), follows the OS and updated on WM_SETTINGCHANGE
 static ui::Theme g_theme = ui::Theme::Dark;
@@ -157,7 +160,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     UNREFERENCED_PARAMETER(hPrevInstance);
     UNREFERENCED_PARAMETER(szCmdLine);
 
-    g_hInstance = hInstance;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     argh::parser cmdl;
@@ -188,7 +190,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     DWORD earlyAbortCode = 0;
 
     // curlpp/libcurl global state must outlive all network activity, including
-    // async image fetches that run on detached futures owned by the static
+    // async image fetches owned by the static
     // changelog renderer in markdown.cpp. Initialise here so it spans the
     // entire application lifetime and is torn down after cfg (and every task it
     // owns) has been destroyed.
@@ -551,9 +553,22 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
         std::stop_source silentStopSource;
 
         // Download: no progress reporting needed in headless mode
-        cfg.DownloadReleaseAsync(
-            cfg.GetSelectedReleaseId(),
-            [](void*, double, double, double, double) -> int { return CURLE_OK; });
+        try
+        {
+            if (!cfg.DownloadReleaseAsync(cfg.GetSelectedReleaseId(),
+                [](void*, double, double, double, double) -> int { return CURLE_OK; }))
+            {
+                spdlog::error("Silent update: failed to start download");
+                cfg.TryDisplayErrorDialog("Silent update failed", "Failed to start download");
+                return NV_E_DOWNLOAD_FAILED;
+            }
+        }
+        catch (const std::exception& e)
+        {
+            spdlog::error("Silent update: failed to launch download: {}", e.what());
+            cfg.TryDisplayErrorDialog("Silent update failed", "Failed to start download");
+            return NV_E_DOWNLOAD_FAILED;
+        }
 
         cfg.WaitForDownloadToFinish();
 
@@ -582,7 +597,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
         spdlog::info("Silent update: verification passed, launching setup");
 
-        if (!cfg.InvokeSetupAsync(silentStopSource.get_token()))
+        bool setupLaunched = false;
+        try
+        {
+            setupLaunched = cfg.InvokeSetupAsync(silentStopSource.get_token());
+        }
+        catch (const std::exception& e)
+        {
+            spdlog::error("Silent update: failed to launch setup: {}", e.what());
+        }
+        if (!setupLaunched)
         {
             spdlog::critical("Silent update: failed to launch setup (already in progress?)");
             cfg.TryDisplayErrorDialog("Silent update failed", "Failed to launch setup process");
@@ -607,6 +631,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                 continue;
             }
 
+            cfg.ResetSetupState();
             if (setupStatus->hasFinished && setupStatus->result.has_value())
             {
                 const auto& setupResult = *setupStatus->result;
@@ -656,21 +681,29 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
         L"NefariusViciusUpdaterClass",
         nullptr
     };
-    ::RegisterClassExW(&wc);
+    if (!::RegisterClassExW(&wc))
+    {
+        spdlog::error("Failed to register main window class: {}", winapi::GetLastErrorStdStr());
+        return NV_E_CREATE_D3D_DEVICE;
+    }
+    const auto unregisterClass = sg::make_scope_guard([&] { ::UnregisterClassW(wc.lpszClassName, wc.hInstance); });
     const HWND hwnd = ::CreateWindowW(
         wc.lpszClassName, windowTitle.c_str(),
         WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME,
         CW_USEDEFAULT, CW_USEDEFAULT, windowWidth, windowHeight,
         nullptr, nullptr, wc.hInstance, nullptr
         );
-
-    // Initialize Direct3D
-    if (!CreateDeviceD3D(hwnd))
+    if (!hwnd)
     {
-        CleanupDeviceD3D();
-        ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        spdlog::error("Failed to create main window: {}", winapi::GetLastErrorStdStr());
         return NV_E_CREATE_D3D_DEVICE;
     }
+    const auto destroyWindow = sg::make_scope_guard([&] { ::DestroyWindow(hwnd); });
+
+    // Initialize Direct3D
+    const auto cleanupDevice = sg::make_scope_guard([] { CleanupDeviceD3D(); });
+    if (!CreateDeviceD3D(hwnd))
+        return NV_E_CREATE_D3D_DEVICE;
 
     cfg.SetWindowHandle(hwnd);
     cfg.ApplyCustomWindowIcon(hwnd);
@@ -678,15 +711,29 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     // Setup Dear ImGui context
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    const auto destroyImGui = sg::make_scope_guard([] { ImGui::DestroyContext(); });
 
-    // disable unused features
+    // Enable keyboard navigation without persisting Dear ImGui settings.
     ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
 
     // Setup Platform/Renderer backends
-    ImGui_ImplWin32_Init(hwnd);
-    ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    if (!ImGui_ImplWin32_Init(hwnd))
+    {
+        spdlog::error("Failed to initialize the ImGui Win32 backend");
+        return NV_E_CREATE_D3D_DEVICE;
+    }
+    const auto shutdownWin32 = sg::make_scope_guard([] { ImGui_ImplWin32_Shutdown(); });
+    g_Dx11BackendInitialized = ImGui_ImplDX11_Init(g_pd3dDevice.get(), g_pd3dDeviceContext.get());
+    if (!g_Dx11BackendInitialized)
+    {
+        spdlog::error("Failed to initialize the ImGui DX11 backend");
+        return NV_E_CREATE_D3D_DEVICE;
+    }
+    const auto shutdownDx11 = sg::make_scope_guard([] { ShutdownDx11Backend(); });
+    const auto shutdownMarkdown = sg::make_scope_guard([] { markdown::Shutdown(); });
 
 #define SCALED(_val_)   ((_val_) * g_scaleFactor)
 
@@ -695,7 +742,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     // get DPI scale
     const UINT dpi = GetDpiForWindow(hwnd);
     spdlog::debug("GetDpiForWindow(hwnd) = {}", dpi);
-    g_scaleFactor = (float)dpi / (float)USER_DEFAULT_SCREEN_DPI;
+    if (dpi != 0)
+        g_scaleFactor = static_cast<float>(dpi) / USER_DEFAULT_SCREEN_DPI;
     spdlog::debug("scaleFactor = {}", g_scaleFactor);
     const int windowWidthPx = (int)SCALED(windowWidth);
     const int windowHeightPx = (int)SCALED(windowHeight);
@@ -717,13 +765,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
         SWP_NOZORDER
         );
 
-    // Use *client* size for ImGui layout (not full window size).
-    RECT clientRect{};
-    GetClientRect(hwnd, &clientRect);
-    g_scaledWidth = static_cast<float>(clientRect.right - clientRect.left);
-    g_scaledHeight = static_cast<float>(clientRect.bottom - clientRect.top);
-    io.DisplaySize = ImVec2(g_scaledWidth, g_scaledHeight);
-
 #pragma warning(default : 4244)
 
     // Fonts are scaled by rebuilding the atlas (see ui::LoadFonts). Do not also use FontGlobalScale,
@@ -739,8 +780,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     }
     ui::LoadFonts(hInstance, 16, g_scaleFactor);
     ui::ApplyImGuiStyle(g_theme, g_scaleFactor);
-    ImGui_ImplDX11_InvalidateDeviceObjects();
-    ImGui_ImplDX11_CreateDeviceObjects();
 
     winapi::SetDarkMode(hwnd, g_theme == ui::Theme::Dark);
 
@@ -758,9 +797,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
     auto currentPage = WizardPage::Start;
     auto instStep = DownloadAndInstallStep::Begin;
-    bool isBackDisabled = false;
     bool isCancelDisabled = false;
     DWORD status = ERROR_SUCCESS;
+    DWORD lastExitCode = 0;
+    DWORD lastWin32Error = ERROR_SUCCESS;
+    const auto resetInstallResult = [&]
+    {
+        status = ERROR_SUCCESS;
+        lastExitCode = 0;
+        lastWin32Error = ERROR_SUCCESS;
+        cfg.SetLastDownloadError({});
+    };
     std::once_flag errorUrlTriggered;
     std::stop_source stopSource;
 
@@ -840,6 +887,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             stopSource.request_stop();
 
             cfg.RequestAbortDownload();
+            markdown::Shutdown();
             cfg.WaitForDownloadToFinish();
             cfg.WaitForSetupToFinish();
             cfg.WaitForVerifyToFinish();
@@ -878,16 +926,28 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             const HRESULT resizeHr = g_pSwapChain->ResizeBuffers(
                 0, g_ResizeWidth, g_ResizeHeight, DXGI_FORMAT_UNKNOWN, 0);
             g_ResizeWidth = g_ResizeHeight = 0;
-            if (!HandleDeviceLost(hwnd, resizeHr))
+            if (!HandleDeviceLost(hwnd, resizeHr) ||
+                (SUCCEEDED(resizeHr) && !HandleDeviceLost(hwnd, CreateRenderTarget())))
             {
                 status = NV_E_CREATE_D3D_DEVICE;
                 PostQuitMessage(static_cast<int>(status));
                 timeoutMs = 0;
                 continue;
             }
-            if (SUCCEEDED(resizeHr))
-                CreateRenderTarget();
         }
+
+        // Native modal dialogs can dispatch DPI/theme messages during an ImGui
+        // frame. Only rebuild the atlas and reset style when no frame is active.
+        if (const auto pendingDpi = std::exchange(g_PendingDpiScale, std::nullopt))
+        {
+            g_scaleFactor = *pendingDpi;
+            spdlog::debug("Updated DPI scale factor to {}", g_scaleFactor);
+            ImGui_ImplDX11_InvalidateDeviceObjects();
+            ui::LoadFonts(hInstance, 16.0f, g_scaleFactor);
+            g_PendingStyleUpdate = true;
+        }
+        if (std::exchange(g_PendingStyleUpdate, false))
+            ui::ApplyImGuiStyle(g_theme, g_scaleFactor);
 
         // Start the Dear ImGui frame
         g_AnimationActive = false;
@@ -907,14 +967,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
         ImGui::Begin("MainWindow", nullptr, flags);
 
-        if (currentPage == WizardPage::Start)
-        {
-            isBackDisabled = true;
-        }
-
-        ImGui::BeginDisabled(isBackDisabled);
+        const bool installFailed = instStep == DownloadAndInstallStep::DownloadFailed ||
+                                   instStep == DownloadAndInstallStep::VerificationFailed ||
+                                   instStep == DownloadAndInstallStep::InstallFailed;
+        ImGui::BeginDisabled(currentPage == WizardPage::Start || currentPage == WizardPage::Finish ||
+                            (currentPage == WizardPage::DownloadAndInstall && !installFailed));
         if (ImGui::Button(ICON_FK_ARROW_LEFT))
         {
+            resetInstallResult();
             --currentPage;
 
             if (currentPage == WizardPage::MultipleVersionsOverview && cfg.HasSingleRelease())
@@ -923,6 +983,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             }
         }
         ImGui::EndDisabled();
+        isCancelDisabled = false;
 
         ImGui::SameLine();
         ImGui::Text("Found Updates for %s", cfg.GetProductName().c_str());
@@ -1052,15 +1113,22 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             }
             case WizardPage::SingleVersionSummary:
             {
-                isBackDisabled = false;
-
                 ImGui::Indent(leftBorderIndent);
                 ImGui::PushFont(G_Font_H1);
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(30));
                 ImGui::Text("Update Summary");
                 ImGui::PopFont();
 
-                const auto& release = cfg.GetSelectedRelease();
+                const int releaseId = cfg.GetSelectedReleaseId();
+                const auto& releases = cfg.GetReleases();
+                if (releaseId < 0 || static_cast<size_t>(releaseId) >= releases.size())
+                {
+                    spdlog::error("No valid release selected for the summary page");
+                    ImGui::TextUnformatted("No release is selected.");
+                    ImGui::Unindent(leftBorderIndent);
+                    break;
+                }
+                const auto& release = releases[static_cast<size_t>(releaseId)];
                 ImGui::TextDisabled("%s (%s)", release.name.c_str(), release.version.c_str());
 
                 const float changelogRegionWidth = ImGui::GetContentRegionAvail().x - SCALED(20);
@@ -1073,13 +1141,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                 // clear, DPI-correct gap between the content and the visible frame edge.
                 // imgui_md wraps via GetContentRegionAvail().x which already reflects the
                 // frame-padded inner width, so no manual SetNextWindowContentSize needed.
-                ImGui::BeginChild(
+                if (ImGui::BeginChild(
                     "Summary",
                     ImVec2(changelogRegionWidth, changelogHeight),
                     true,
-                    ImGuiWindowFlags_None
-                );
-                markdown::RenderChangelog(release.summary.empty() ? "This release contains no summary." : release.summary);
+                    ImGuiWindowFlags_None))
+                    markdown::RenderChangelog(release.summary.empty() ? "This release contains no summary." : release.summary, cfg);
                 ImGui::EndChild();
 
                 // Place "Download and install" to the left of the always-present Cancel button.
@@ -1100,6 +1167,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 #endif
                 if (downloadClicked)
                 {
+                    resetInstallResult();
                     instStep = DownloadAndInstallStep::Begin;
                     currentPage = WizardPage::DownloadAndInstall;
                 }
@@ -1111,8 +1179,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             }
             case WizardPage::MultipleVersionsOverview:
             {
-                isBackDisabled = false;
-
                 ImGui::Indent(leftBorderIndent);
                 ImGui::PushFont(G_Font_H1);
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(30));
@@ -1166,9 +1232,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                             "##release",
                             isSelected,
                             ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick);
-                        if (rowClicked)
+                        if (rowClicked && cfg.SetSelectedRelease(i))
                         {
-                            cfg.SetSelectedRelease(i);
                             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
                             {
                                 currentPage = WizardPage::SingleVersionSummary;
@@ -1231,16 +1296,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             }
             case WizardPage::DownloadAndInstall:
             {
-                static DWORD lastExitCode = 0;
-                static DWORD lastWin32Error = ERROR_SUCCESS;
                 static std::atomic<double> totalToDownload = 0;
                 static std::atomic<double> totalDownloaded = 0;
+                isCancelDisabled = true;
 
                 // use this state to reset everything since the user might retry on error
                 if (instStep == DownloadAndInstallStep::Begin)
                 {
-                    isBackDisabled = true;
-                    isCancelDisabled = true;
+                    resetInstallResult();
 
                     totalToDownload = 0;
                     totalDownloaded = 0;
@@ -1258,59 +1321,58 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(30));
 
-                const auto downloadStatus = cfg.GetReleaseDownloadStatus();
-
-                // checks if a download is currently running or has been invoked;
-                // guard on instStep so post-download states (Verifying, PrepareInstall, etc.)
-                // do not restart the download just because the completed task was reset
-                if (!downloadStatus.has_value() &&
-                    (instStep == DownloadAndInstallStep::Begin ||
-                     instStep == DownloadAndInstallStep::Downloading))
+                if (instStep == DownloadAndInstallStep::Begin)
                 {
-                    lastExitCode = 0;
-                    totalToDownload = 0;
-                    totalDownloaded = 0;
-
-                    // start download
-                    cfg.DownloadReleaseAsync(
-                        cfg.GetSelectedReleaseId(),
-                        [](void* pData, double downloadTotal, double downloaded, double uploadTotal, double uploaded) -> int
-                        {
-                            UNREFERENCED_PARAMETER(pData);
-                            UNREFERENCED_PARAMETER(uploadTotal);
-                            UNREFERENCED_PARAMETER(uploaded);
-
-                            totalToDownload.store(downloadTotal, std::memory_order_relaxed);
-                            totalDownloaded.store(downloaded, std::memory_order_relaxed);
-
-                            return CURLE_OK;
-                        });
-
-                    instStep = DownloadAndInstallStep::Downloading;
-                }
-
-                const bool downloadHasFinished = downloadStatus.has_value() && downloadStatus->hasFinished;
-
-                // download has finished, advance step
-                if (instStep == DownloadAndInstallStep::Downloading && downloadHasFinished)
-                {
-                    if (downloadStatus->result.has_value() && downloadStatus->result->has_value())
+                    bool downloadLaunched = false;
+                    try
                     {
-                        spdlog::debug("Download finished successfully");
-                        instStep = DownloadAndInstallStep::DownloadSucceeded;
+                        downloadLaunched = cfg.DownloadReleaseAsync(
+                            cfg.GetSelectedReleaseId(),
+                            [](void*, double downloadTotal, double downloaded, double, double) -> int
+                            {
+                                totalToDownload.store(downloadTotal, std::memory_order_relaxed);
+                                totalDownloaded.store(downloaded, std::memory_order_relaxed);
+                                return CURLE_OK;
+                            });
                     }
+                    catch (const std::exception& e)
+                    {
+                        spdlog::error("Failed to launch download: {}", e.what());
+                    }
+                    if (downloadLaunched)
+                        instStep = DownloadAndInstallStep::Downloading;
                     else
                     {
-                        const std::string dlError = downloadStatus->result.has_value()
-                                                        ? downloadStatus->result->error()
-                                                        : "Download task completed without a result";
-                        spdlog::debug("Download failed: {}", dlError);
-                        cfg.SetLastDownloadError(dlError);
+                        cfg.SetLastDownloadError("Failed to start download.");
                         instStep = DownloadAndInstallStep::DownloadFailed;
                     }
-                    // result consumed — drop the completed future so subsequent frames
-                    // skip polling entirely instead of calling wait_for() on a ready future
-                    cfg.ResetReleaseDownloadState();
+                }
+
+                if (instStep == DownloadAndInstallStep::Downloading)
+                {
+                    if (const auto downloadStatus = cfg.GetReleaseDownloadStatus(); !downloadStatus)
+                    {
+                        cfg.SetLastDownloadError("Download task was not found.");
+                        instStep = DownloadAndInstallStep::DownloadFailed;
+                    }
+                    else if (!downloadStatus->isDownloading)
+                    {
+                        if (downloadStatus->result.has_value() && downloadStatus->result->has_value())
+                        {
+                            spdlog::debug("Download finished successfully");
+                            instStep = DownloadAndInstallStep::DownloadSucceeded;
+                        }
+                        else
+                        {
+                            const std::string dlError = downloadStatus->result.has_value()
+                                                            ? downloadStatus->result->error()
+                                                            : "Download task completed without a result";
+                            spdlog::debug("Download failed: {}", dlError);
+                            cfg.SetLastDownloadError(dlError);
+                            instStep = DownloadAndInstallStep::DownloadFailed;
+                        }
+                        cfg.ResetReleaseDownloadState();
+                    }
                 }
 
                 switch (instStep)
@@ -1369,18 +1431,23 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(5));
                             ui::IndeterminateProgressBar(ImVec2(ImGui::GetContentRegionAvail().x - leftBorderIndent, 0.0f));
                         }
-                        else if (verStatus->hasFinished && verStatus->result.has_value())
+                        else
                         {
-                            const auto& verResult = *verStatus->result;
                             cfg.ResetVerifyState();
-
-                            if (verResult)
+                            if (!verStatus->result.has_value())
+                            {
+                                cfg.SetLastDownloadError("Verification task completed without a result.");
+                                status = NV_E_DOWNLOAD_FAILED;
+                                instStep = DownloadAndInstallStep::VerificationFailed;
+                            }
+                            else if (*verStatus->result)
                             {
                                 spdlog::info("Verification passed, advancing to install");
                                 instStep = DownloadAndInstallStep::PrepareInstall;
                             }
                             else
                             {
+                                const auto& verResult = *verStatus->result;
                                 spdlog::error("Verification failed: {}", verResult.error().message);
                                 cfg.SetLastDownloadError(verResult.error().message);
                                 status = verResult.error().exitCode;
@@ -1394,7 +1461,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                     case DownloadAndInstallStep::VerificationFailed:
 
                         isCancelDisabled = false;
-                        isBackDisabled = false;
 
                         ImGui::Text(ICON_FK_EXCLAMATION_TRIANGLE " Verification failed");
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(10));
@@ -1412,9 +1478,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(35));
                         if (ImGui::Button("Retry download"))
                         {
-                            cfg.SetLastDownloadError({});
+                            resetInstallResult();
                             instStep = DownloadAndInstallStep::Begin;
-                            currentPage = WizardPage::DownloadAndInstall;
+                            isCancelDisabled = true;
                         }
 
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(15));
@@ -1424,7 +1490,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                     case DownloadAndInstallStep::DownloadFailed:
 
                         isCancelDisabled = false;
-                        isBackDisabled = false;
                         status = NV_E_DOWNLOAD_FAILED;
 
                         ImGui::Text(ICON_FK_EXCLAMATION_TRIANGLE " Download failed");
@@ -1441,8 +1506,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(35));
                         if (ImGui::Button("Retry now"))
                         {
+                            resetInstallResult();
                             instStep = DownloadAndInstallStep::Begin;
-                            currentPage = WizardPage::DownloadAndInstall;
+                            isCancelDisabled = true;
                         }
 
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(15));
@@ -1454,10 +1520,26 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                         break;
                     case DownloadAndInstallStep::PrepareInstall:
                     {
-                        cfg.InvokeSetupAsync(stopSource.get_token());
-
-                        spdlog::debug("Setup process launched asynchronously");
-                        instStep = DownloadAndInstallStep::InstallRunning;
+                        bool setupLaunched = false;
+                        try
+                        {
+                            setupLaunched = cfg.InvokeSetupAsync(stopSource.get_token());
+                        }
+                        catch (const std::exception& e)
+                        {
+                            spdlog::error("Failed to launch setup: {}", e.what());
+                        }
+                        if (setupLaunched)
+                        {
+                            spdlog::debug("Setup process launched asynchronously");
+                            instStep = DownloadAndInstallStep::InstallRunning;
+                        }
+                        else
+                        {
+                            cfg.SetLastDownloadError("Failed to launch setup process.");
+                            status = NV_E_SETUP_LAUNCH_FAILED;
+                            instStep = DownloadAndInstallStep::InstallFailed;
+                        }
 
                         break;
                     }
@@ -1467,6 +1549,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
 
                         if (!setupStatus.has_value())
                         {
+                            cfg.SetLastDownloadError("Setup task was not found.");
                             status = NV_E_SETUP_FAILED;
                             instStep = DownloadAndInstallStep::InstallFailed;
                         }
@@ -1478,6 +1561,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                         }
                         else if (setupStatus->hasFinished && setupStatus->result.has_value())
                         {
+                            cfg.ResetSetupState();
                             const auto& setupResult = *setupStatus->result;
                             if (setupResult.has_value())
                             {
@@ -1487,6 +1571,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                                     spdlog::info("Setup finished successfully; exitCode: {}, win32Error: {}",
                                                  sr.exitCode, sr.win32Error);
                                     lastExitCode = sr.exitCode;
+                                    status = cfg.GetSuccessExitCode(NV_S_UPDATE_FINISHED);
                                     instStep = DownloadAndInstallStep::InstallSucceeded;
                                 }
                                 else
@@ -1510,6 +1595,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                                 status = setupResult.error().exitCode;
                                 instStep = DownloadAndInstallStep::InstallFailed;
                             }
+                        }
+                        else
+                        {
+                            cfg.ResetSetupState();
+                            cfg.SetLastDownloadError("Setup task completed without a result.");
+                            status = NV_E_SETUP_FAILED;
+                            instStep = DownloadAndInstallStep::InstallFailed;
                         }
                     }
 
@@ -1581,23 +1673,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                         }
 
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(35));
-                    /* TODO: currently bugged, fix later!
-                if (ImGui::Button("Retry now"))
-                {
-                    instStep = DownloadAndInstallStep::PrepareInstall;
-                }
-
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (15 * scaleFactor));
-                */
                         ImGui::Text("You can also press the " ICON_FK_ARROW_LEFT " button in the top left to retry.");
 
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(15));
                         ImGui::Text("Press the 'Cancel' button to abort and close.");
 
                         isCancelDisabled = false;
-                        isBackDisabled = false;
-
-                    // TODO: handle error
 
                         break;
                     case DownloadAndInstallStep::InstallSucceeded:
@@ -1631,12 +1712,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
                             }
                         }
 
-                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + SCALED(20));
-                        if (ImGui::Button("Finish"))
-                        {
-                            ++currentPage;
-                        }
-
                         break;
                     }
                 }
@@ -1656,7 +1731,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
         ImGui::SetCursorPosY(footerSepY);
         ImGui::Separator();
 
-        const char* cancelLabel = currentPage == WizardPage::Finish ? "Finish" : "Cancel";
+        const char* cancelLabel = currentPage == WizardPage::Finish ||
+            (currentPage == WizardPage::DownloadAndInstall && instStep == DownloadAndInstallStep::InstallSucceeded)
+            ? "Finish" : "Cancel";
         ImGui::SetCursorPos(ImVec2(ui::RightAlignButtonX(cancelLabel), footerButtonY));
         ImGui::BeginDisabled(isCancelDisabled);
         if (ImGui::Button(cancelLabel))
@@ -1678,8 +1755,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             clear_color.z * clear_color.w,
             clear_color.w
         };
-        g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
-        g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_color_with_alpha);
+        auto* renderTarget = g_mainRenderTargetView.get();
+        g_pd3dDeviceContext->OMSetRenderTargets(1, &renderTarget, nullptr);
+        g_pd3dDeviceContext->ClearRenderTargetView(renderTarget, clear_color_with_alpha);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
         // Present
@@ -1711,20 +1789,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             timeoutMs = 100;
         }
     }
-
-    // Stop accepting new changelog image downloads and wait for any in-flight one to
-    // finish; it captures g_pd3dDevice and runs curl calls on a background task (see
-    // markdown::Shutdown), so this must happen before the D3D/curlpp teardown below.
-    markdown::Shutdown();
-
-    // Cleanup
-    ImGui_ImplDX11_Shutdown();
-    ImGui_ImplWin32_Shutdown();
-    ImGui::DestroyContext();
-
-    CleanupDeviceD3D();
-    ::DestroyWindow(hwnd);
-    ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
 
     return static_cast<int>(status);
 }
@@ -1816,12 +1880,14 @@ bool CreateDeviceD3D(HWND hWnd)
             2,
             D3D11_SDK_VERSION,
             &sd,
-            &g_pSwapChain,
-            &g_pd3dDevice,
+            g_pSwapChain.put(),
+            g_pd3dDevice.put(),
             &featureLevel,
-            &g_pd3dDeviceContext
+            g_pd3dDeviceContext.put()
             );
         if (res == DXGI_ERROR_UNSUPPORTED) // Try high-performance WARP software driver if hardware is not available.
+        {
+            CleanupDeviceD3D();
             res = D3D11CreateDeviceAndSwapChain(
                 nullptr,
                 D3D_DRIVER_TYPE_WARP,
@@ -1831,11 +1897,12 @@ bool CreateDeviceD3D(HWND hWnd)
                 2,
                 D3D11_SDK_VERSION,
                 &sd,
-                &g_pSwapChain,
-                &g_pd3dDevice, &featureLevel,
-                &g_pd3dDeviceContext
+                g_pSwapChain.put(),
+                g_pd3dDevice.put(), &featureLevel,
+                g_pd3dDeviceContext.put()
                 );
-        if (res == S_OK)
+        }
+        if (SUCCEEDED(res))
         {
             chosen = effect;
             break;
@@ -1844,12 +1911,14 @@ bool CreateDeviceD3D(HWND hWnd)
         // Failed call should already null the outputs; drop anything leftover before the next try.
         CleanupDeviceD3D();
     }
-    if (res != S_OK)
+    if (FAILED(res))
+    {
+        spdlog::error("Failed to create D3D11 device and swap chain: {:#010x}", static_cast<unsigned>(res));
         return false;
+    }
 
     spdlog::debug("Created D3D11 swap chain with SwapEffect {}", SwapEffectName(chosen));
-    CreateRenderTarget();
-    return true;
+    return SUCCEEDED(CreateRenderTarget());
 }
 
 bool RecreateDeviceD3D(HWND hWnd)
@@ -1858,7 +1927,7 @@ bool RecreateDeviceD3D(HWND hWnd)
     spdlog::warn("D3D device lost (GetDeviceRemovedReason={:#010x}), recreating",
                  static_cast<unsigned>(reason));
 
-    ImGui_ImplDX11_Shutdown();
+    ShutdownDx11Backend();
     markdown::InvalidateDeviceResources();
     CleanupDeviceD3D();
 
@@ -1868,7 +1937,12 @@ bool RecreateDeviceD3D(HWND hWnd)
         return false;
     }
 
-    ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    g_Dx11BackendInitialized = ImGui_ImplDX11_Init(g_pd3dDevice.get(), g_pd3dDeviceContext.get());
+    if (!g_Dx11BackendInitialized)
+    {
+        spdlog::error("Failed to reinitialize the ImGui DX11 backend");
+        return false;
+    }
     g_ResizeWidth = g_ResizeHeight = 0;
     g_SwapChainOccluded = false;
     g_FramesToRender = 3;
@@ -1887,38 +1961,43 @@ bool HandleDeviceLost(HWND hWnd, HRESULT hr)
 void CleanupDeviceD3D()
 {
     CleanupRenderTarget();
-    if (g_pSwapChain)
-    {
-        g_pSwapChain->Release();
-        g_pSwapChain = nullptr;
-    }
-    if (g_pd3dDeviceContext)
-    {
-        g_pd3dDeviceContext->Release();
-        g_pd3dDeviceContext = nullptr;
-    }
-    if (g_pd3dDevice)
-    {
-        g_pd3dDevice->Release();
-        g_pd3dDevice = nullptr;
-    }
+    g_pSwapChain = nullptr;
+    g_pd3dDeviceContext = nullptr;
+    g_pd3dDevice = nullptr;
 }
 
-void CreateRenderTarget()
+HRESULT CreateRenderTarget()
 {
-    ID3D11Texture2D* pBackBuffer;
-    g_pSwapChain->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer));
-    g_pd3dDevice->CreateRenderTargetView(pBackBuffer, nullptr, &g_mainRenderTargetView);
-    pBackBuffer->Release();
+    if (!g_pSwapChain || !g_pd3dDevice)
+        return E_POINTER;
+    winrt::com_ptr<ID3D11Texture2D> pBackBuffer;
+    HRESULT hr = g_pSwapChain->GetBuffer(0, IID_PPV_ARGS(pBackBuffer.put()));
+    if (FAILED(hr) || !pBackBuffer)
+    {
+        spdlog::error("Failed to get the swap chain back buffer: {:#010x}", static_cast<unsigned>(hr));
+        return FAILED(hr) ? hr : E_POINTER;
+    }
+    hr = g_pd3dDevice->CreateRenderTargetView(pBackBuffer.get(), nullptr, g_mainRenderTargetView.put());
+    if (FAILED(hr) || !g_mainRenderTargetView)
+    {
+        spdlog::error("Failed to create the D3D11 render target: {:#010x}", static_cast<unsigned>(hr));
+        return FAILED(hr) ? hr : E_POINTER;
+    }
+    return hr;
 }
 
 void CleanupRenderTarget()
 {
-    if (g_mainRenderTargetView)
-    {
-        g_mainRenderTargetView->Release();
-        g_mainRenderTargetView = nullptr;
-    }
+    // The immediate context can hold its own back-buffer reference after rendering.
+    if (g_pd3dDeviceContext)
+        g_pd3dDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
+    g_mainRenderTargetView = nullptr;
+}
+
+void ShutdownDx11Backend()
+{
+    if (std::exchange(g_Dx11BackendInitialized, false))
+        ImGui_ImplDX11_Shutdown();
 }
 
 // Forward declare message handler from imgui_impl_win32.cpp
@@ -1931,7 +2010,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 // Generally you may always pass all inputs to dear imgui, and hide them from your application based on those two flags.
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-    if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
+    if (ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
         return true;
 
     switch (msg)
@@ -1945,9 +2024,6 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             g_Minimized = false;
             g_ResizeWidth = static_cast<UINT>(LOWORD(lParam)); // Queue resize
             g_ResizeHeight = static_cast<UINT>(HIWORD(lParam));
-            ImGui::GetIO().DisplaySize = ImVec2(static_cast<float>(g_ResizeWidth), static_cast<float>(g_ResizeHeight));
-            g_scaledWidth = static_cast<float>(g_ResizeWidth);
-            g_scaledHeight = static_cast<float>(g_ResizeHeight);
             return 0;
         case WM_SYSCOMMAND:
             if ((wParam & 0xfff0) == SC_KEYMENU) // Disable ALT application menu
@@ -1960,32 +2036,16 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
         case WM_DPICHANGED:
         {
-            auto suggestedRect = reinterpret_cast<RECT*>(lParam);
-            SetWindowPos(hWnd, NULL, suggestedRect->left, suggestedRect->top,
-                         suggestedRect->right - suggestedRect->left,
-                         suggestedRect->bottom - suggestedRect->top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-            // Update ImGui scaling
-            const float dpiScale = HIWORD(wParam) / (float)USER_DEFAULT_SCREEN_DPI;
-            g_scaleFactor = dpiScale;
-            spdlog::debug("Updated DPi scale factor to {}", g_scaleFactor);
-            ImGui::GetIO().FontGlobalScale = 1.0f;
-
-            RECT clientRect;
-            GetClientRect(hWnd, &clientRect);
-            g_scaledWidth = static_cast<float>(clientRect.right - clientRect.left);
-            g_scaledHeight = static_cast<float>(clientRect.bottom - clientRect.top);
-            ImGui::GetIO().DisplaySize = ImVec2(g_scaledWidth, g_scaledHeight);
-
-            // Reload fonts + style for the new DPI, and rebuild the DX11 font texture.
-            if (g_hInstance)
+            if (const UINT dpi = HIWORD(wParam); dpi != 0)
+                g_PendingDpiScale = static_cast<float>(dpi) / USER_DEFAULT_SCREEN_DPI;
+            if (const auto* suggestedRect = reinterpret_cast<const RECT*>(lParam))
             {
-                ui::LoadFonts(g_hInstance, 16.0f, g_scaleFactor);
-                ui::ApplyImGuiStyle(g_theme, g_scaleFactor);
-                ImGui_ImplDX11_InvalidateDeviceObjects();
-                ImGui_ImplDX11_CreateDeviceObjects();
+                SetWindowPos(hWnd, nullptr, suggestedRect->left, suggestedRect->top,
+                             suggestedRect->right - suggestedRect->left,
+                             suggestedRect->bottom - suggestedRect->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
             }
-            break;
+            return 0;
         }
         case WM_SETTINGCHANGE:
         {
@@ -1996,6 +2056,7 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 // The theme change affects both the fallback accent color (light/dark hue) and
                 // the ImGui style, so invalidate the cache before re-reading either.
                 winapi::InvalidateAccentColorCache();
+                g_PendingStyleUpdate = true;
 
                 const auto lightResult = winapi::IsLightThemeActive();
                 if (!lightResult)
@@ -2008,7 +2069,6 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 if (newTheme != g_theme)
                 {
                     g_theme = newTheme;
-                    ui::ApplyImGuiStyle(g_theme, g_scaleFactor);
                     winapi::SetDarkMode(hWnd, g_theme == ui::Theme::Dark);
                     spdlog::debug("OS theme changed to {}", g_theme == ui::Theme::Dark ? "dark" : "light");
                 }
@@ -2019,6 +2079,7 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             // Sent when the user changes the accent / colorization color in Settings.
             winapi::InvalidateAccentColorCache();
+            g_PendingStyleUpdate = true;
             break;
         }
 

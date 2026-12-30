@@ -38,6 +38,7 @@ public sealed class DsHidMiniUpdatesEndpointTests : IClassFixture<ServerFactory>
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.True(response.Headers.CacheControl?.Public);
+        Assert.Contains("X-Vicius-OS-Architecture", response.Headers.Vary);
         Assert.Equal(TimeSpan.FromHours(1), response.Headers.CacheControl?.MaxAge);
         Assert.Null(request.Content);
         Assert.Equal(string.Empty, request.RequestUri?.Query);

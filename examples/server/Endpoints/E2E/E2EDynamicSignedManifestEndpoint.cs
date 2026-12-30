@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 
 using FastEndpoints;
@@ -80,13 +79,13 @@ internal sealed class E2EDynamicSignedManifestEndpoint : Endpoint<E2EDynamicSign
         if (string.IsNullOrEmpty(artifactsDir))
             ThrowError("E2E_ARTIFACTS_DIR is not set", 500);
 
-        string zipPath = Path.Combine(artifactsDir, "payload.zip");
-        if (!File.Exists(zipPath))
+        string? zipPath = E2EGuard.FindArtifact(artifactsDir, "payload.zip");
+        if (zipPath is null)
             ThrowError("E2E fixture 'payload.zip' not found in artifacts directory", 500);
 
         // Build the canonical UpdateResponse. PublishedAt is pinned so that the manifest bytes
         // are deterministic across manifest and minisig requests within one server run.
-        string checksum = E2EGuard.ComputeSha256(zipPath);
+        string checksum = await E2EGuard.ComputeSha256Async(zipPath, ct);
         string baseUrl = E2EGuard.BaseUrl(HttpContext);
 
         UpdateResponse canonical = new()
@@ -125,22 +124,17 @@ internal sealed class E2EDynamicSignedManifestEndpoint : Endpoint<E2EDynamicSign
         if (isMinisig)
         {
             byte[] sig = _signer.SignE2EDetached(canonicalBytes);
-            HttpContext.Response.ContentType = "application/octet-stream";
-            HttpContext.Response.StatusCode = 200;
-            await HttpContext.Response.Body.WriteAsync(sig, ct);
+            await HttpContext.Response.WriteBytesAsync(sig, "application/octet-stream", ct);
             return;
         }
 
-        // Serve the manifest body. Tampered variant mutates the version string in raw JSON so
-        // the change cannot be missed without touching the signature path.
-        byte[] body = isDynamicTampered
-            ? Encoding.UTF8.GetBytes(
-                Encoding.UTF8.GetString(canonicalBytes).Replace("\"version\":\"2.0.0\"", "\"version\":\"9.9.9\""))
-            : canonicalBytes;
+        if (isDynamicTampered)
+        {
+            canonical.Releases[0].Version = new Version(9, 9, 9);
+            canonicalBytes = JsonSerializer.SerializeToUtf8Bytes(canonical, ManifestJson.SerializerOptions);
+        }
 
-        HttpContext.Response.ContentType = "application/json";
-        HttpContext.Response.StatusCode = 200;
-        await HttpContext.Response.Body.WriteAsync(body, ct);
+        await HttpContext.Response.WriteBytesAsync(canonicalBytes, "application/json", ct);
     }
 }
 

@@ -498,6 +498,7 @@ namespace web
         SET_CURL(CURLOPT_MAXREDIRS, opts.maxRedirects);
         SET_CURL(CURLOPT_NOSIGNAL, 1L);
         SET_CURL(CURLOPT_CONNECTTIMEOUT, opts.connectTimeoutSecs);
+        SET_CURL(CURLOPT_TIMEOUT, opts.totalTimeoutSecs);
         SET_CURL(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
         SET_CURL(CURLOPT_HEADEROPT, static_cast<long>(CURLHEADER_SEPARATE));
         if (opts.timeoutSecs > 0)

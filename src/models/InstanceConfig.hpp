@@ -138,6 +138,14 @@ namespace models
 
         [[nodiscard]] std::list<std::string> BuildCommonHeaders() const;
 
+        std::expected<SetupResult, UpdaterFailure> ExecuteSetup(const std::stop_token&);
+
+    public:
+        static constexpr int MAX_TIMEOUT_SECS = 180; // 3 minutes
+        static constexpr int MAX_TIMEOUT_SECS_TOTAL = 3600; // 1 hour
+        static constexpr int MAX_RETRY_COUNT = 10;
+        static constexpr int MAX_REDIRECTS = 5;
+
         /**
          * \brief Builds an HttpGetOptions struct pre-populated from the NetworkConfig.
          *
@@ -150,14 +158,6 @@ namespace models
          * \param targetUrl URL that will be fetched (used for PAC/WPAD evaluation).
          */
         [[nodiscard]] web::HttpGetOptions BuildBaseHttpOptions(const std::string& targetUrl) const;
-
-        std::expected<SetupResult, UpdaterFailure> ExecuteSetup(const std::stop_token&);
-
-    public:
-        static constexpr int MAX_TIMEOUT_SECS = 180; // 3 minutes
-        static constexpr int MAX_TIMEOUT_SECS_TOTAL = 3600; // 1 hour
-        static constexpr int MAX_RETRY_COUNT = 10;
-        static constexpr int MAX_REDIRECTS = 5;
 
         std::string serverUrlTemplate;
         std::optional<std::vector<std::string>> fallbackServerUrlTemplates;
@@ -229,7 +229,7 @@ namespace models
 
         bool SetSelectedRelease(const int releaseIndex = 0)
         {
-            if (releaseIndex < 0 || releaseIndex >= static_cast<int>(remote.releases.size()))
+            if (releaseIndex < 0 || static_cast<size_t>(releaseIndex) >= remote.releases.size())
             {
                 return false;
             }
@@ -239,12 +239,12 @@ namespace models
             return true;
         }
 
-        std::filesystem::path GetLocalReleaseTempFilePath(const int releaseId) const
+        [[nodiscard]] const UpdateRelease* GetSelectedRelease() const
         {
-            return remote.releases[ releaseId ].localTempFilePath;
+            if (selectedRelease < 0 || static_cast<size_t>(selectedRelease) >= remote.releases.size())
+                return nullptr;
+            return &remote.releases[ selectedRelease ];
         }
-
-        UpdateRelease& GetSelectedRelease() { return remote.releases[ selectedRelease ]; }
 
         int GetSelectedReleaseId() const { return selectedRelease; }
 
@@ -274,14 +274,8 @@ namespace models
          */
         [[nodiscard]] bool IsProductUpdateAvailable(const semver::version& currentVersion)
         {
-            if (remote.releases.empty())
-            {
-                return false;
-            }
-
-            const auto latest = GetSelectedRelease().GetSemVersion();
-
-            return util::CompareVersions(latest, currentVersion) > 0;
+            const auto* release = GetSelectedRelease();
+            return release && util::CompareVersions(release->GetSemVersion(), currentVersion) > 0;
         }
 
         /**
@@ -481,9 +475,9 @@ namespace models
         std::optional<ExitCodeCheck> ExitCodeCheck()
         {
             // check if our release has the settings first
-            if (const auto& release = GetSelectedRelease(); release.exitCode.has_value())
+            if (const auto* release = GetSelectedRelease(); release && release->exitCode.has_value())
             {
-                return release.exitCode;
+                return release->exitCode;
             }
 
             // fallback to instance-global value, if any
@@ -511,9 +505,9 @@ namespace models
             // Determine the raw flag (release-level first, then instance-level fallback).
             const bool wantsAdmin = [&]() -> bool
             {
-                if (const auto& release = GetSelectedRelease(); release.runAsAdmin.has_value())
+                if (const auto* release = GetSelectedRelease(); release && release->runAsAdmin.has_value())
                 {
-                    return release.runAsAdmin.value();
+                    return release->runAsAdmin.value();
                 }
                 return remote.instance.has_value() && remote.instance.value().runAsAdmin.value_or(false);
             }();
@@ -581,7 +575,9 @@ namespace models
             }
 
             const auto& map = check->messages.value();
-            const auto it = map.find(std::to_string(static_cast<int>(exitCode)));
+            auto it = map.find(std::to_string(exitCode));
+            if (it == map.end() && exitCode > INT32_MAX)
+                it = map.find(std::to_string(static_cast<int32_t>(exitCode))); // Legacy signed representation.
             if (it == map.end())
             {
                 return std::nullopt;
@@ -783,5 +779,5 @@ namespace models
     };
 
     NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(InstanceConfig, serverUrlTemplate, fallbackServerUrlTemplates, filenameRegex,
-                                                    authority, network, stateId)
+                                                    authority, network, stateId, channel)
 }

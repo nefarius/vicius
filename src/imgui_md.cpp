@@ -25,6 +25,8 @@
 
 #include "imgui_md.h"
 #include "MarkdownParserFlags.h"
+#include <imgui_internal.h>
+#include <limits>
 
 // DPI scale factor is owned by main.cpp (kept as a simple global for this app).
 extern float g_scaleFactor;
@@ -94,13 +96,10 @@ void imgui_md::BLOCK_LI(const MD_BLOCK_LI_DETAIL*, bool e)
 
 		list_info& nfo = m_list_stack.back();
 		if (nfo.is_ol) {
-			ImGui::Text("%d%c", nfo.cur_ol++, nfo.delim);
+			ImGui::Text("%u%c", nfo.cur_ol++, nfo.delim);
 			ImGui::SameLine();
 		} else {
 			if (nfo.delim == '*') {
-				float cx = ImGui::GetCursorPosX();
-				cx -= ImGui::GetStyle().FramePadding.x * 2;
-				ImGui::SetCursorPosX(cx);
 				ImGui::Bullet();
 			} else {
 				ImGui::Text("%c", nfo.delim);
@@ -178,6 +177,7 @@ void imgui_md::BLOCK_TABLE(const MD_BLOCK_TABLE_DETAIL*, bool e)
 		m_table_col_pos.clear();
 
 		m_table_last_pos = ImGui::GetCursorPos();
+		m_table_start_x = m_table_last_pos.x;
 	} else {
 
 		ImGui::NewLine();
@@ -191,15 +191,15 @@ void imgui_md::BLOCK_TABLE(const MD_BLOCK_TABLE_DETAIL*, bool e)
 
 			const ImVec2 wp = ImGui::GetWindowPos();
 			const ImVec2 sp = ImGui::GetStyle().ItemSpacing;
-			const float wx = wp.x + sp.x / 2;
+			const float wx = wp.x + sp.x / 2 - ImGui::GetScrollX();
 			const float wy = wp.y - sp.y / 2 - ImGui::GetScrollY();
 
-			for (int i = 0; i < m_table_col_pos.size(); ++i) {
-				m_table_col_pos[i] += wx;
+			for (float& x : m_table_col_pos) {
+				x += wx;
 			}
 
-			for (int i = 0; i < m_table_row_pos.size(); ++i) {
-				m_table_row_pos[i] += wy;
+			for (float& y : m_table_row_pos) {
+				y += wy;
 			}
 
 			////////////////////////////////////////////////////////////////////
@@ -210,7 +210,7 @@ void imgui_md::BLOCK_TABLE(const MD_BLOCK_TABLE_DETAIL*, bool e)
 
 			const float xmin = m_table_col_pos.front();
 			const float xmax = m_table_col_pos.back();
-			for (int i = 0; i < m_table_row_pos.size(); ++i) {
+			for (size_t i = 0; i < m_table_row_pos.size(); ++i) {
 				const float p = m_table_row_pos[i];
 				dl->AddLine(ImVec2(xmin, p), ImVec2(xmax, p), c, 
 					i == 1 && m_table_header_highlight ? 2.0f : 1.0f);
@@ -218,7 +218,7 @@ void imgui_md::BLOCK_TABLE(const MD_BLOCK_TABLE_DETAIL*, bool e)
 
 			const float ymin = m_table_row_pos.front();
 			const float ymax = m_table_row_pos.back();
-			for (int i = 0; i < m_table_col_pos.size(); ++i) {
+			for (size_t i = 0; i < m_table_col_pos.size(); ++i) {
 				const float p = m_table_col_pos[i];
 				dl->AddLine(ImVec2(p, ymin), ImVec2(p, ymax), c, 1.0f);
 			}
@@ -259,22 +259,20 @@ void imgui_md::BLOCK_TH(const MD_BLOCK_TD_DETAIL* d, bool e)
 void imgui_md::BLOCK_TD(const MD_BLOCK_TD_DETAIL*, bool e)
 {
 	if (e) {
-
-		if (m_table_next_column < m_table_col_pos.size()) {
-			ImGui::SetCursorPosX(m_table_col_pos[m_table_next_column]);
-		} else {
+		if (m_table_next_column >= m_table_col_pos.size()) {
 			m_table_col_pos.push_back(m_table_last_pos.x);
 		}
 
-		++m_table_next_column;
-
-		ImGui::Indent(m_table_col_pos[m_table_next_column - 1]);
-		ImGui::SetCursorPos(
-			ImVec2(m_table_col_pos[m_table_next_column - 1], m_table_row_pos.back()));
+		const float column_x = m_table_col_pos[m_table_next_column++];
+		m_table_cell_indent = column_x - m_table_start_x;
+		if (m_table_cell_indent != 0.0f)
+			ImGui::Indent(m_table_cell_indent);
+		ImGui::SetCursorPos(ImVec2(column_x, m_table_row_pos.back()));
 
 	} else {
 		const ImVec2 p = ImGui::GetCursorPos();
-		ImGui::Unindent(m_table_col_pos[m_table_next_column - 1]);
+		if (m_table_cell_indent != 0.0f)
+			ImGui::Unindent(m_table_cell_indent);
 		ImGui::SetCursorPosX(p.x);
 		if (p.y > m_table_last_pos.y)m_table_last_pos.y = p.y;
 	}
@@ -291,7 +289,7 @@ void imgui_md::BLOCK_TD(const MD_BLOCK_TD_DETAIL*, bool e)
 ////////////////////////////////////////////////////////////////////////////////
 void imgui_md::set_href(bool e, const MD_ATTRIBUTE& src)
 {
-	if (e) {
+	if (e && src.text && src.size > 0) {
 		m_href.assign(src.text, src.size);
 	} else {
 		m_href.clear();
@@ -352,41 +350,55 @@ void imgui_md::SPAN_STRONG(bool e)
 
 void imgui_md::SPAN_IMG(const MD_SPAN_IMG_DETAIL* d, bool e)
 {
-	m_is_image = e;
-
-	set_href(e, d->src);
-
-	if (e) {
-
-		image_info nfo;
-		if (get_image(nfo)) {
-
-			const float scale = g_scaleFactor;
-			nfo.size.x *= scale;
-			nfo.size.y *= scale;
-
-
-			ImVec2 const csz = ImGui::GetContentRegionAvail();
-			if (nfo.size.x > csz.x) {
-				const float r = nfo.size.y / nfo.size.x;
-				nfo.size.x = csz.x;
-				nfo.size.y = csz.x * r;
-			}
-
-			ImGui::Image(nfo.texture_id, nfo.size, nfo.uv0, nfo.uv1, nfo.col_tint, nfo.col_border);
-
-			if (ImGui::IsItemHovered()) {
-
-				//if (d->title.size) {
-				//	ImGui::SetTooltip("%.*s", (int)d->title.size, d->title.text);
-				//}
-
-				if (ImGui::IsMouseReleased(0)) {
-					open_url();
-				}
-			}
-		}
+	if (!e) {
+		if (--m_image_depth == 0)
+			m_img_href.clear();
+		return;
 	}
+	// Markdown can nest images in alt text; only render the outermost one.
+	if (m_image_depth++ != 0 || !d || !d->src.text || d->src.size == 0)
+		return;
+	const int image_id = m_next_image_id++;
+
+	const float available = ImGui::GetContentRegionAvail().x;
+	if (available <= 0.0f)
+		return;
+	m_img_href.assign(d->src.text, d->src.size);
+
+	image_info nfo{};
+	if (!get_image(nfo) || nfo.size.x <= 0.0f || nfo.size.y <= 0.0f)
+		return;
+
+	nfo.size.x *= g_scaleFactor;
+	nfo.size.y *= g_scaleFactor;
+	if (nfo.size.x > available) {
+		nfo.size.y *= available / nfo.size.x;
+		nfo.size.x = available;
+	}
+	const auto& target = m_href.empty() ? m_img_href : m_href;
+	ImGui::PushID(this);
+	ImGui::PushID(image_id);
+	const bool activated = ImGui::InvisibleButton("##markdown-image", nfo.size, ImGuiButtonFlags_EnableNav);
+	ImGui::PopID();
+	ImGui::PopID();
+	const bool focused = ImGui::GetIO().NavVisible && ImGui::IsItemFocused();
+	const bool hovered = ImGui::IsItemHovered();
+	if (ImGui::IsItemVisible()) {
+		const auto min = ImGui::GetItemRectMin();
+		const auto max = ImGui::GetItemRectMax();
+		auto* draw = ImGui::GetWindowDrawList();
+		draw->AddImage(nfo.texture_id, min, max, nfo.uv0, nfo.uv1, ImGui::GetColorU32(nfo.col_tint));
+		if (focused)
+			draw->AddRect(min, max, ImGui::GetColorU32(ImGuiCol_NavCursor), 0.0f, 2.0f);
+		else if (nfo.col_border.w > 0.0f)
+			draw->AddRect(min, max, ImGui::GetColorU32(nfo.col_border));
+	}
+	if (hovered)
+		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+	if (!m_href.empty() && (hovered || focused))
+		ImGui::SetTooltip("%s", target.c_str());
+	if (activated)
+		open_url(target);
 }
 
 void imgui_md::SPAN_CODE(bool)
@@ -422,11 +434,12 @@ void imgui_md::SPAN_DEL(bool e)
 
 void imgui_md::render_text(const char* str, const char* str_end)
 {
-	const float scale = ImGui::GetIO().FontGlobalScale;
+	if (m_image_depth > 0 || str == str_end)
+		return;
 	const ImGuiStyle& s = ImGui::GetStyle();
 	bool is_lf = false;
 
-	while (!m_is_image && str < str_end) {
+	while (str < str_end) {
 
 		const char* te = str_end;
 
@@ -440,10 +453,12 @@ void imgui_md::render_text(const char* str, const char* str_end)
 				wl -= ImGui::GetCursorPosX();
 			}
 
-			te = ImGui::GetFont()->CalcWordWrapPositionA(
-				scale, str, str_end, wl);
+			te = ImGui::GetFont()->CalcWordWrapPosition(ImGui::GetFontSize(), str, str_end, wl);
 
-			if (te == str)++te;
+			if (te == str) {
+				unsigned int codepoint;
+				te += ImTextCharFromUtf8(&codepoint, str, str_end);
+			}
 		}
 
 		
@@ -461,7 +476,7 @@ void imgui_md::render_text(const char* str, const char* str_end)
 				ImGui::SetTooltip("%s", m_href.c_str());
 
 				if (ImGui::IsMouseReleased(0)) {
-					open_url();
+					open_url(m_href);
 				}
 			} else {
 				c.w *= 0.65f;
@@ -486,9 +501,9 @@ void imgui_md::render_text(const char* str, const char* str_end)
 
 bool imgui_md::render_entity(const char* str, const char* str_end)
 {
-	const size_t sz = str_end - str;
-	if (strncmp(str, "&nbsp;", sz) == 0) {
-		ImGui::TextUnformatted(""); ImGui::SameLine();
+	if (std::string_view(str, str_end - str) == "&nbsp;") {
+		constexpr char nbsp[] = "\xC2\xA0";
+		render_text(nbsp, nbsp + 2);
 		return true;
 	}
 	return false;
@@ -557,32 +572,31 @@ static std::string get_div_class(const char* str, const char* str_end)
 
 bool imgui_md::check_html(const char* str, const char* str_end)
 {
-	const size_t sz = str_end - str;
+	const std::string_view tag(str, str_end - str);
 
-	if (strncmp(str, "<br>", sz) == 0) {
+	if (tag == "<br>" || tag == "<br/>" || tag == "<br />") {
 		ImGui::NewLine();
 		return true;
 	}
-	if (strncmp(str, "<hr>", sz) == 0) {
+	if (tag == "<hr>" || tag == "<hr/>" || tag == "<hr />") {
 		ImGui::Separator();
 		return true;
 	}
-	if (strncmp(str, "<u>", sz) == 0) {
+	if (tag == "<u>") {
 		m_is_underline = true;
 		return true;
 	}
-	if (strncmp(str, "</u>", sz) == 0) {
+	if (tag == "</u>") {
 		m_is_underline = false;
 		return true;
 	}
 
-	const size_t div_sz = 4;
-	if (strncmp(str, "<div", sz > div_sz ? div_sz : sz) == 0) {
-		m_div_stack.emplace_back(get_div_class(str + div_sz, str_end));
+	if (tag == "<div>" || ((tag.starts_with("<div ") || tag.starts_with("<div\t")) && tag.ends_with('>'))) {
+		m_div_stack.emplace_back(get_div_class(str + 4, str_end));
 		html_div(m_div_stack.back(), true);
 		return true;
 	}
-	if (strncmp(str, "</div>", sz) == 0) {
+	if (tag == "</div>") {
 		if (m_div_stack.empty())return false;
 		html_div(m_div_stack.back(), false);
 		m_div_stack.pop_back();
@@ -592,24 +606,15 @@ bool imgui_md::check_html(const char* str, const char* str_end)
 }
 
 
-void imgui_md::html_div(const std::string& dclass, bool e)
+void imgui_md::html_div(const std::string&, bool)
 {
-	//Example:
-#if 0 
-	if (dclass == "red") {
-		if (e) {
-			ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 0, 0, 255));
-		} else {
-			ImGui::PopStyleColor();
-		}
-	}
-#endif
-	dclass; e;
 }
 
 
 int imgui_md::text(MD_TEXTTYPE type, const char* str, const char* str_end)
 {
+	if (m_image_depth > 0)
+		return 0;
 	switch (type) {
 	case MD_TEXT_NORMAL:
 		render_text(str, str_end);
@@ -712,6 +717,8 @@ int imgui_md::block(MD_BLOCKTYPE type, void* d, bool e)
 
 int imgui_md::span(MD_SPANTYPE type, void* d, bool e)
 {
+	if (m_image_depth > 0 && type != MD_SPAN_IMG)
+		return 0;
 	switch (type)
 	{
 	case MD_SPAN_EM:
@@ -754,8 +761,30 @@ int imgui_md::span(MD_SPANTYPE type, void* d, bool e)
 
 int imgui_md::print(const char* str, const char* str_end)
 {
+	m_href.clear();
+	m_img_href.clear();
+	m_is_underline = m_is_strikethrough = m_is_em = m_is_strong = m_is_code = false;
+	m_is_table_header = m_is_table_body = false;
+	m_hlevel = m_image_depth = 0;
+	m_next_image_id = 0;
+	m_table_next_column = 0;
+	m_table_start_x = m_table_cell_indent = 0.0f;
+	m_table_last_pos = ImVec2(0, 0);
+	m_table_col_pos.clear();
+	m_table_row_pos.clear();
+	m_list_stack.clear();
+	m_div_stack.clear();
+
 	if (str >= str_end)return 0;
-	return md_parse(str, (MD_SIZE)(str_end - str), &m_md, this);
+	const auto size = static_cast<size_t>(str_end - str);
+	if (size > (std::numeric_limits<MD_SIZE>::max)())
+		return -1;
+	const int result = md_parse(str, static_cast<MD_SIZE>(size), &m_md, this);
+	while (!m_div_stack.empty()) {
+		html_div(m_div_stack.back(), false);
+		m_div_stack.pop_back();
+	}
+	return result;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -792,9 +821,9 @@ ImVec4 imgui_md::get_color() const
 }
 
 
-bool imgui_md::get_image(image_info& nfo) const
+bool imgui_md::get_image(image_info& nfo)
 {
-	//Use m_href to identify images
+	//Use m_img_href to identify images
 	
 	//Example - Imgui font texture
 	nfo.texture_id = ImGui::GetIO().Fonts->TexID;
@@ -807,23 +836,12 @@ bool imgui_md::get_image(image_info& nfo) const
 	return true;
 };
 
-void imgui_md::open_url() const
+void imgui_md::open_url(std::string_view) const
 {
-	//Example:
-
-#if 0	
-	if (!m_is_image) {
-		SDL_OpenURL(m_href.c_str());
-	} else {
-		//image clicked
-	}
-#endif
 }
 
 void imgui_md::soft_break()
 {
-	//Example:
-#if 0
-	ImGui::NewLine();
-#endif
+	constexpr char space[] = " ";
+	render_text(space, space + 1);
 }

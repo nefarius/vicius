@@ -20,12 +20,14 @@ namespace Nefarius.Vicius.Example.Server.Services;
 /// </summary>
 internal sealed class MinisignManifestSigner
 {
+    private readonly ILogger<MinisignManifestSigner> _logger;
     private readonly MinisignPrivateKey? _productionKey;
     private readonly MinisignPrivateKey? _e2eKey;
     private readonly Lock _lock = new();
 
     public MinisignManifestSigner(ILogger<MinisignManifestSigner> logger)
     {
+        _logger = logger;
         _productionKey = TryLoadKey(logger, "MINISIGN_SECKEY", "MINISIGN_PASSWORD", "production");
         _e2eKey = TryLoadKey(logger, "E2E_MINISIGN_SECKEY", "E2E_MINISIGN_PASSWORD", "E2E");
     }
@@ -57,21 +59,67 @@ internal sealed class MinisignManifestSigner
             throw new InvalidOperationException($"MinisignManifestSigner {scope} key is not configured.");
 
         // Core.SignHashed requires a real file path; write a temp file, sign it, read the sidecar.
-        string tmpFile = Path.Combine(Path.GetTempPath(), $"vicius-manifest-{Guid.NewGuid():N}.json");
+        string directory = CreatePrivateDirectory(Path.GetTempPath());
+        string tmpFile = Path.Combine(directory, "manifest.json");
         string sigFile = tmpFile + ".minisig";
         try
         {
+            File.WriteAllBytes(tmpFile, manifestBytes);
             lock (_lock)
-            {
-                File.WriteAllBytes(tmpFile, manifestBytes);
-                Core.SignHashed(tmpFile, key);
-                return File.ReadAllBytes(sigFile);
-            }
+                SignFile(tmpFile, key);
+            return File.ReadAllBytes(sigFile);
         }
         finally
         {
-            if (File.Exists(tmpFile)) File.Delete(tmpFile);
-            if (File.Exists(sigFile)) File.Delete(sigFile);
+            TryCleanup(() => File.Delete(tmpFile));
+            TryCleanup(() => File.Delete(sigFile));
+            TryCleanup(() => Directory.Delete(directory));
+        }
+    }
+
+    internal static void SignFile(string path, MinisignPrivateKey key) =>
+        Core.SignHashed(path, key, untrustedComment: "Vicius update manifest signature",
+            trustedComment: "Vicius update manifest");
+
+    internal static void GenerateE2EKeyPair(string outDir, string password)
+    {
+        Directory.CreateDirectory(outDir);
+        string directory = CreatePrivateDirectory(outDir);
+        try
+        {
+            Core.GenerateKeyPair(password, writeOutputFiles: true, outputFolder: directory, keyPairFileName: "e2e");
+            string key = Path.Combine(directory, "e2e.key");
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(key, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+            File.Move(key, Path.Combine(outDir, "e2e.key"), overwrite: true);
+            File.Move(Path.Combine(directory, "e2e.pub"), Path.Combine(outDir, "e2e.pub"), overwrite: true);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static string CreatePrivateDirectory(string parent)
+    {
+        string path = Path.Combine(parent, $"vicius-signing-{Guid.NewGuid():N}");
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(path);
+        else
+            Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return path;
+    }
+
+    private void TryCleanup(Action cleanup)
+    {
+        try
+        {
+            cleanup();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Failed to clean up temporary minisign files");
         }
     }
 

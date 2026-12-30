@@ -39,7 +39,7 @@ namespace models
     {
     public:
         RegistryView view{RegistryView::Default};
-        RegistryHive hive;
+        RegistryHive hive{RegistryHive::Invalid};
         std::string key;
         std::string value;
     };

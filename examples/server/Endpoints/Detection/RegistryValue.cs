@@ -76,10 +76,10 @@ internal sealed class RegistryValueEndpoint : EndpointWithoutRequest
                     ExitCode = new ExitCodeCheck
                     {
                         SuccessCodes =
-                        {
+                        [
                             0, // regular success
                             3010 // success, but reboot required
-                        }
+                        ]
                     }
                 }
             }

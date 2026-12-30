@@ -186,7 +186,7 @@ namespace util
 
     void stripNulls(std::wstring& s) { s.erase(std::ranges::find(s, L'\0'), s.end()); }
 
-    std::string FormatByteSize(const std::optional<size_t>& bytes)
+    std::string FormatByteSize(const std::optional<uint64_t>& bytes)
     {
         if (!bytes.has_value())
         {

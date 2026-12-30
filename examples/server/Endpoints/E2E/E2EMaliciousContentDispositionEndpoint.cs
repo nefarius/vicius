@@ -1,6 +1,7 @@
 using FastEndpoints;
 
 using Nefarius.Vicius.Abstractions.Models;
+using Nefarius.Vicius.Example.Server.Services;
 
 namespace Nefarius.Vicius.Example.Server.Endpoints.E2E;
 
@@ -33,11 +34,11 @@ internal sealed class E2EMaliciousContentDispositionEndpoint : EndpointWithoutRe
         if (string.IsNullOrEmpty(artifactsDir))
             ThrowError("E2E_ARTIFACTS_DIR is not set", 500);
 
-        string zipPath = Path.Combine(artifactsDir, "payload.zip");
-        if (!File.Exists(zipPath))
+        string? zipPath = E2EGuard.FindArtifact(artifactsDir, "payload.zip");
+        if (zipPath is null)
             ThrowError("E2E fixture 'payload.zip' not found in artifacts directory", 500);
 
-        string checksum = E2EGuard.ComputeSha256(zipPath);
+        string checksum = await E2EGuard.ComputeSha256Async(zipPath, ct);
         string baseUrl = E2EGuard.BaseUrl(HttpContext);
 
         UpdateResponse response = new()
@@ -91,9 +92,11 @@ internal sealed class E2EMaliciousContentDispositionArtifactEndpoint : EndpointW
         }
 
         string artifactsDir = E2EGuard.ArtifactsDir;
-        string zipPath = Path.Combine(artifactsDir, "payload.zip");
+        if (string.IsNullOrEmpty(artifactsDir))
+            ThrowError("E2E_ARTIFACTS_DIR is not set", 500);
 
-        if (!File.Exists(zipPath))
+        string? zipPath = E2EGuard.FindArtifact(artifactsDir, "payload.zip");
+        if (zipPath is null)
         {
             await Send.NotFoundAsync(ct);
             return;
@@ -102,9 +105,6 @@ internal sealed class E2EMaliciousContentDispositionArtifactEndpoint : EndpointW
         // Deliberately hostile: quoted, path-traversal, wrong extension. The updater's
         // sanitizer must reject this outright rather than trying to interpret it.
         HttpContext.Response.Headers["Content-Disposition"] = "attachment; filename=\"..\\..\\evil.exe\"";
-        HttpContext.Response.ContentType = "application/zip";
-        HttpContext.Response.StatusCode = 200;
-        await using FileStream fs = File.OpenRead(zipPath);
-        await fs.CopyToAsync(HttpContext.Response.Body, ct);
+        await HttpContext.Response.WriteFileAsync(zipPath, "application/zip", ct);
     }
 }

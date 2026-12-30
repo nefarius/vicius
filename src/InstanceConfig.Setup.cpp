@@ -330,12 +330,18 @@ namespace
     std::expected<ZipDeployment, std::string> PlanZipDeployment(
         const fs::path& stage, const fs::path& root, const models::UpdateRelease& release)
     {
+        const auto defaultDisposition = release.zipExtractDefaultFileDisposition.value_or(Disposition::CreateOrReplace);
+        if (defaultDisposition == Disposition::Invalid)
+            return std::unexpected("Invalid default ZIP file disposition");
+
         ZipDeployment deployment{.root = fs::canonical(root)};
         Overrides overrides;
         if (release.zipExtractFileDispositionOverrides)
         {
             for (const auto& [name, disposition] : *release.zipExtractFileDispositionOverrides)
             {
+                if (disposition == Disposition::Invalid)
+                    return std::unexpected("Invalid ZIP file disposition for '" + name + "'");
                 const auto normalized = setuppayload::NormalizeArchivePath(name);
                 if (!normalized || normalized->empty())
                     return std::unexpected("ZIP disposition must name a path strictly below the installation root");
@@ -355,7 +361,6 @@ namespace
             deployment.deletes.emplace_back(name);
         }
 
-        const auto defaultDisposition = release.zipExtractDefaultFileDisposition.value_or(Disposition::CreateOrReplace);
         std::set<std::wstring, IgnoreCase> stagedPaths;
         const fs::recursive_directory_iterator end;
         for (auto it = fs::recursive_directory_iterator(stage); it != end; ++it)
@@ -651,13 +656,12 @@ std::expected<models::SetupResult, models::UpdaterFailure> models::InstanceConfi
         if (const auto check = ExitCodeCheck())
         {
             success = success || check->skipCheck ||
-                      std::ranges::find(check->successCodes, static_cast<int>(exitCode)) != check->successCodes.end();
+                      std::ranges::any_of(check->successCodes, [exitCode](int32_t code) {
+                          return static_cast<DWORD>(code) == exitCode;
+                      });
             if (!success && check->messages)
-            {
-                if (const auto it = check->messages->find(std::to_string(static_cast<int>(exitCode)));
-                    it != check->messages->end())
-                    success = it->second.isSuccess.value_or(false);
-            }
+                if (const auto message = GetExitCodeMessage(exitCode))
+                    success = message->isSuccess.value_or(false);
         }
         return SetupResult{.exitCode = exitCode, .win32Error = ERROR_SUCCESS, .succeeded = success};
     }

@@ -1,6 +1,9 @@
-﻿using FastEndpoints;
+﻿using System.Text;
+
+using FastEndpoints;
 
 using Nefarius.Vicius.Abstractions.Models;
+using Nefarius.Vicius.Example.Server.Services;
 
 using Newtonsoft.Json;
 using Newtonsoft.Json.Serialization;
@@ -16,6 +19,8 @@ namespace Nefarius.Vicius.Example.Server.Endpoints.Schema;
 /// </summary>
 internal sealed class SchemaEndpoint : EndpointWithoutRequest
 {
+    private static readonly byte[] SchemaBytes = BuildSchema();
+
     public override void Configure()
     {
         Get("api/vicius/master/schema.json");
@@ -23,7 +28,13 @@ internal sealed class SchemaEndpoint : EndpointWithoutRequest
         Options(x => x.WithTags("Schemas"));
     }
 
-    public override async Task HandleAsync(CancellationToken ct)
+    public override Task HandleAsync(CancellationToken ct)
+    {
+        HttpContext.Response.Headers.CacheControl = "public, max-age=86400";
+        return HttpContext.Response.WriteBytesAsync(SchemaBytes, "application/json", ct).AsTask();
+    }
+
+    private static byte[] BuildSchema()
     {
         NewtonsoftJsonSchemaGeneratorSettings settings = new()
         {
@@ -35,9 +46,7 @@ internal sealed class SchemaEndpoint : EndpointWithoutRequest
             }
         };
         JsonSchemaGenerator generator = new(settings);
-        JsonSchema? schema = generator.Generate(typeof(UpdateResponse));
-        string? schemaData = schema.ToJson();
-
-        await Send.StringAsync(schemaData, contentType: "application/json", cancellation: ct);
+        JsonSchema schema = generator.Generate(typeof(UpdateResponse));
+        return Encoding.UTF8.GetBytes(schema.ToJson());
     }
 }

@@ -10,9 +10,11 @@ internal sealed class FakeGitHubApiService : IGitHubApiService
 
     public IEnumerable<Release>? AllReleases { get; set; }
 
-    public Task<Release?> GetLatestRelease(string owner, string name) =>
-        Task.FromResult(LatestRelease);
+    public Func<CancellationToken, Task<Release?>>? FetchLatest { get; set; }
 
-    public Task<IEnumerable<Release>?> GetAllReleases(string owner, string name) =>
+    public Task<Release?> GetLatestRelease(string owner, string name, CancellationToken ct = default) =>
+        FetchLatest?.Invoke(ct) ?? Task.FromResult(LatestRelease);
+
+    public Task<IEnumerable<Release>?> GetAllReleases(string owner, string name, CancellationToken ct = default) =>
         Task.FromResult(AllReleases);
 }

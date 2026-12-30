@@ -64,11 +64,11 @@ internal sealed class DownloadLocationExampleEndpoint : EndpointWithoutRequest
                     ExitCode = new ExitCodeCheck
                     {
                         SuccessCodes =
-                        {
+                        [
                             0, // regular success
                             3010 // success, but reboot required
                             // 1602 // failure (user cancelled) - you normally wouldn't want that as a success code, just an example
-                        }
+                        ]
                     }
                 }
             }

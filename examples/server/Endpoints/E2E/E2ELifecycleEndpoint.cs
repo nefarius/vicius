@@ -40,11 +40,11 @@ internal sealed class E2ELifecycleEndpoint : EndpointWithoutRequest
         if (string.IsNullOrEmpty(artifactsDir))
             ThrowError("E2E_ARTIFACTS_DIR is not set", 500);
 
-        string zipPath = Path.Combine(artifactsDir, "payload.zip");
-        if (!File.Exists(zipPath))
+        string? zipPath = E2EGuard.FindArtifact(artifactsDir, "payload.zip");
+        if (zipPath is null)
             ThrowError("E2E fixture 'payload.zip' not found in artifacts directory", 500);
 
-        string checksum = E2EGuard.ComputeSha256(zipPath);
+        string checksum = await E2EGuard.ComputeSha256Async(zipPath, ct);
         string baseUrl = E2EGuard.BaseUrl(HttpContext);
         // Reuses payload.zip bytes as a stand-in "image": the client's WIC decode will fail
         // once the delayed response eventually arrives, but that happens long after the

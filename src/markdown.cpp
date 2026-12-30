@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "Util.h"
 #include "Http.h"
+#include "InstanceConfig.hpp"
+#include "Raii.h"
 #include "imgui_md.h"
 
 #include <directxtk/WICTextureLoader.h>
@@ -16,124 +18,72 @@ ImFont* G_Font_H3 = nullptr;
 ImFont* G_Font_Default = nullptr;
 ImFont* G_Font_Bold = nullptr;
 
-extern ID3D11Device* g_pd3dDevice;
-// DPI scale factor is owned by main.cpp
-extern float g_scaleFactor;
+extern winrt::com_ptr<ID3D11Device> g_pd3dDevice;
 
+namespace
+{
 struct D3DResource
 {
-    winrt::com_ptr<ID3D11Resource> resource;
     winrt::com_ptr<ID3D11ShaderResourceView> view;
-
     uint32_t width;
     uint32_t height;
 };
 
-using OptionalD3DResource = std::optional<D3DResource>;
-using SharedFutureD3DResource = std::shared_future<OptionalD3DResource>;
-using OptionalSharedFutureD3DResource = std::optional<SharedFutureD3DResource>;
-using D3DResourceMap = std::map<std::string, OptionalD3DResource>;
-
-
-// Mapping of image URLs -> DirectX textures
-namespace
+bool IsImageContentType(const web::HttpHeaders& headers)
 {
-    D3DResourceMap G_ImageTextures;
+    const auto it = headers.find("content-type");
+    if (it == headers.end())
+        return false;
+    auto type = std::string_view(it->second);
+    type = type.substr(0, type.find(';'));
+    const auto end = type.find_last_not_of(" \t");
+    if (end == std::string_view::npos)
+        return false;
+    type = type.substr(0, end + 1);
+    constexpr std::string_view prefix = "image/";
+    if (type.size() <= prefix.size())
+        return false;
+    const auto lower = [](char ch) { return ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch; };
+    return std::ranges::equal(type.substr(0, prefix.size()), prefix,
+                             [&](char a, char b) { return lower(a) == b; }) &&
+           std::ranges::all_of(type.substr(prefix.size()), [](char ch) {
+               return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                      (ch >= '0' && ch <= '9') || std::string_view("!#$%&'+-.^_`|~").find(ch) != std::string_view::npos;
+           });
 }
 
-
-/**
- * \brief Markdown parser and render widget.
- */
-struct changelog : imgui_md
+struct changelog final : imgui_md
 {
-    std::map<std::string, OptionalD3DResource> _images;
-    std::string m_img_href;
-    std::regex m_regex_link_target;
-    std::map<std::string /* URL */, OptionalSharedFutureD3DResource /* Texture downloader */> imageDownloadTasks;
-    // Set once by Shutdown(); checked before starting any new download so no task is ever
-    // launched after the caller has started tearing down libcurl/D3D.
-    std::atomic_bool shuttingDown{false};
+    using Clock = std::chrono::steady_clock;
+    static constexpr size_t MaxConcurrentDownloads = 3;
+    static constexpr size_t MaxCachedTextures = 16;
+    static constexpr size_t MaxFailedUrls = 256;
+    static constexpr size_t MaxImageBytes = 6 * 1024 * 1024;
+    static constexpr uint32_t MaxImageDimension = 2048;
+    static constexpr int MaxAttempts = 2;
+    static constexpr auto RetryDelay = std::chrono::seconds(3);
 
-    explicit changelog(const D3DResourceMap& images)
-        : _images(images)
+    struct FailedImage
     {
-        m_regex_link_target = std::regex(
-            R"(\)\]\((https?:\/\/(www\.)?[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_\+.~#?&//=]*))\))",
-            std::regex_constants::icase
-            );
-    }
+        int attempts = 0;
+        Clock::time_point retryAfter{};
+    };
 
-    void SPAN_IMG(const MD_SPAN_IMG_DETAIL* d, bool e) override
+    struct CachedImage
     {
-        m_is_image = e;
+        D3DResource texture;
+        int lastUsedFrame;
+    };
 
-        m_img_href.assign(d->src.text, d->src.size);
-        auto src = std::string(d->src.text + d->src.size);
-
-        auto matchesBegin = std::sregex_iterator(src.begin(), src.end(), m_regex_link_target);
-        auto matchesEnd = std::sregex_iterator();
-
-        std::string real_h_ref;
-        real_h_ref.assign(d->src.text, d->src.size);
-        bool is_link = false;
-
-        if (matchesBegin != matchesEnd)
-        {
-            if (const std::smatch& match = *matchesBegin; match.size() > 1)
-            {
-                real_h_ref.assign(match[ 1 ]);
-                is_link = true;
-            }
-        }
-
-        if (e)
-        {
-            image_info nfo;
-            if (get_image(nfo))
-            {
-                const float scale = g_scaleFactor;
-                nfo.size.x *= scale;
-                nfo.size.y *= scale;
-
-                const ImVec2 csz = ImGui::GetContentRegionAvail();
-                if (nfo.size.x > csz.x)
-                {
-                    const float r = nfo.size.y / nfo.size.x;
-                    nfo.size.x = csz.x;
-                    nfo.size.y = csz.x * r;
-                }
-
-                ImGui::Image(nfo.texture_id, nfo.size, nfo.uv0, nfo.uv1, nfo.col_tint, nfo.col_border);
-
-                if (ImGui::IsItemHovered())
-                {
-                    if (is_link)
-                    {
-                        ImGui::SetTooltip("%s", real_h_ref.c_str());
-                    }
-
-                    if (ImGui::IsMouseReleased(0))
-                    {
-                        (void)winapi::OpenExternalUrl(real_h_ref);
-                    }
-                }
-            }
-        }
-    }
+    std::map<std::string, CachedImage> images;
+    std::map<std::string, FailedImage> imageFailures;
+    std::map<std::string, std::future<std::optional<D3DResource>>> imageDownloadTasks;
+    const models::InstanceConfig* config = nullptr;
+    std::stop_source downloadStop;
+    bool shuttingDown = false;
 
     ImFont* get_font() const override
     {
-        if (m_is_table_header)
-        {
-            return G_Font_Bold;
-        }
-
-        if (m_is_strong)
-        {
-            return G_Font_Bold;
-        }
-
         switch (m_hlevel)
         {
             case 1:
@@ -144,7 +94,7 @@ struct changelog : imgui_md
                 return G_Font_H3;
             default:
             case 0:
-                return G_Font_Default;
+                return (m_is_table_header || m_is_strong) ? G_Font_Bold : G_Font_Default;
         }
     }
 
@@ -161,173 +111,177 @@ struct changelog : imgui_md
         return ImGui::GetStyle().Colors[ImGuiCol_Text];
     }
 
-    void open_url() const override
+    void open_url(std::string_view url) const override
     {
-        (void)winapi::OpenExternalUrl(m_href);
+        (void)winapi::OpenExternalUrl(url);
     }
 
-    // ReSharper disable once CppMemberFunctionMayBeStatic
-    OptionalD3DResource DownloadImageTexture(const std::string& url) const
+    static std::optional<D3DResource> DownloadImageTexture(
+        const std::string& url, const models::InstanceConfig& config,
+        const winrt::com_ptr<ID3D11Device>& device, std::stop_token stop)
     {
-        auto getResult = web::HttpGet(url, {
-            .timeoutSecs        = 5,
-            .connectTimeoutSecs = 10,
-            .maxRedirects       = 5,
+        if (stop.stop_requested())
+            return std::nullopt;
+        auto opts = config.BuildBaseHttpOptions(url);
+        if (stop.stop_requested())
+            return std::nullopt;
+        opts.allowLoopbackHttp = false;
+        opts.connectTimeoutSecs = 5;
+        opts.totalTimeoutSecs = 10;
+
+        std::string body;
+        auto transfer = web::StreamHttpGet(url, opts, {
+            .write = [&](long status, const web::HttpHeaders& headers, std::string_view bytes) {
+                if (stop.stop_requested() || status != httplib::OK_200 ||
+                    !IsImageContentType(headers) || bytes.size() > MaxImageBytes - body.size())
+                    return false;
+                body.append(bytes);
+                return true;
+            },
+            .progress = [stop](curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+                return stop.stop_requested() ? 1 : 0;
+            },
+            .maxTransferBytes = MaxImageBytes,
         });
 
-        if (!getResult || getResult->httpCode != httplib::OK_200) return std::nullopt;
-
-        const auto& response = *getResult;
-
-        winrt::com_ptr<ID3D11Resource> txt;
-        winrt::com_ptr<ID3D11ShaderResourceView> srv;
-
-        winrt::init_apartment();
-
-        HRESULT hr = CreateWICTextureFromMemory(
-            g_pd3dDevice,
-            reinterpret_cast<const uint8_t*>(response.body.data()),
-            response.body.length(),
-            txt.put(),
-            srv.put()
-            );
-
-        return SUCCEEDED(hr)
-                   ? std::make_optional<D3DResource>({txt, srv})
-                   : std::nullopt;
-    }
-
-    /**
-     * \brief Downloads a remote image resource and caches it in memory.
-     * \param url The href of the image.
-     * \return An OptionalD3DResource.
-     */
-    OptionalD3DResource GetImageTexture(const std::string& url)
-    {
-        // this gets called on every frame so we only download it once and cache it
-        if (!_images.contains(url))
-        {
-            if (shuttingDown.load(std::memory_order_acquire))
-            {
-                return std::nullopt;
-            }
-
-            // no download task is assigned to the given url, initiate
-            if (!imageDownloadTasks.contains(url) || !imageDownloadTasks[ url ].has_value())
-            {
-                const OptionalSharedFutureD3DResource downloadTask =
-                    std::async(
-                        std::launch::async,
-                        &changelog::DownloadImageTexture,
-                        this,
-                        url
-                        );
-                imageDownloadTasks[ url ] = downloadTask;
-            }
-            // task is running or finished
-            else if (imageDownloadTasks[ url ].has_value())
-            {
-                const OptionalSharedFutureD3DResource task = imageDownloadTasks[ url ];
-                const std::future_status status = task->wait_for(std::chrono::milliseconds(1));
-
-                const bool isDownloading = status == std::future_status::timeout;
-                const bool hasFinished = status == std::future_status::ready;
-
-                // no texture to report yet
-                if (isDownloading) return std::nullopt;
-
-                // task done (succeeded or failed)
-                if (hasFinished)
-                {
-                    OptionalD3DResource res = task->get();
-
-                    // got our image, cache and return
-                    if (res != std::nullopt)
-                    {
-                        auto [ width, height ] = GetTextureSize(res.value().view);
-
-                        res.value().width = width;
-                        res.value().height = height;
-
-                        _images.emplace(url, res);
-                        return res;
-                    }
-
-                    // retry on next frame
-                    imageDownloadTasks[ url ].reset();
-                }
-            }
-
+        if (stop.stop_requested() || !transfer || transfer->transferCode != CURLE_OK ||
+            transfer->httpCode != httplib::OK_200 || body.empty() || !IsImageContentType(transfer->headers))
             return std::nullopt;
-        }
 
-        return _images[ url ];
-    }
-
-    static std::pair<uint32_t, uint32_t> GetTextureSize(const winrt::com_ptr<ID3D11ShaderResourceView>& srv)
-    {
-        if (!srv)
-            return {0, 0};
-
-        winrt::init_apartment();
+        const winapi::ScopedComInit apartment(COINIT_MULTITHREADED);
+        if (FAILED(apartment.result()) && apartment.result() != RPC_E_CHANGED_MODE)
+            return std::nullopt;
 
         winrt::com_ptr<ID3D11Resource> resource;
-        srv->GetResource(resource.put());
+        winrt::com_ptr<ID3D11ShaderResourceView> view;
+        const HRESULT hr = CreateWICTextureFromMemoryEx(
+            device.get(), reinterpret_cast<const uint8_t*>(body.data()), body.size(),
+            MaxImageDimension, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0,
+            WIC_LOADER_FORCE_RGBA32, resource.put(), view.put());
+        if (FAILED(hr) || !resource || !view)
+            return std::nullopt;
 
         const auto texture = resource.try_as<ID3D11Texture2D>();
         if (!texture)
-            return {0, 0}; // Not a texture2D
-
-        D3D11_TEXTURE2D_DESC desc;
+            return std::nullopt;
+        D3D11_TEXTURE2D_DESC desc{};
         texture->GetDesc(&desc);
-
-        return {desc.Width, desc.Height};
+        if (desc.Width == 0 || desc.Height == 0 ||
+            desc.Width > MaxImageDimension || desc.Height > MaxImageDimension)
+            return std::nullopt;
+        return D3DResource{std::move(view), desc.Width, desc.Height};
     }
 
-    /**
-     * \brief Waits for in-flight image downloads and drops cached textures / tasks.
-     *        Does not set \c shuttingDown, so a later render can re-download.
-     */
-    void InvalidateDeviceResources()
+    void CollectFinishedDownloads()
     {
-        // wait() never rethrows a stored exception (only get() does), so this is safe even
-        // if DownloadImageTexture's WIC/curl call chain ever starts throwing.
-        for (auto& entry : imageDownloadTasks)
+        for (auto it = imageDownloadTasks.begin(); it != imageDownloadTasks.end();)
         {
-            if (entry.second.has_value())
+            if (it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
             {
-                entry.second->wait();
+                ++it;
+                continue;
+            }
+            auto task = imageDownloadTasks.extract(it++);
+            try
+            {
+                if (auto resource = task.mapped().get())
+                {
+                    images.emplace(task.key(), CachedImage{std::move(*resource), ImGui::GetFrameCount()});
+                    imageFailures.erase(task.key());
+                    continue;
+                }
+            }
+            catch (...)
+            {
+                spdlog::warn("Markdown image task failed with an exception");
+            }
+            imageFailures.at(task.key()).retryAfter = Clock::now() + RetryDelay;
+        }
+    }
+
+    const D3DResource* GetImageTexture(const std::string& url)
+    {
+        const int frame = ImGui::GetFrameCount();
+        if (const auto it = images.find(url); it != images.end())
+        {
+            it->second.lastUsedFrame = frame;
+            return &it->second.texture;
+        }
+        if (shuttingDown || !config || !g_pd3dDevice || url.size() > 4096 ||
+            imageDownloadTasks.size() >= MaxConcurrentDownloads || imageDownloadTasks.contains(url))
+            return nullptr;
+
+        auto failure = imageFailures.find(url);
+        if (failure == imageFailures.end())
+        {
+            if (imageFailures.size() >= MaxFailedUrls)
+                return nullptr;
+            if (!web::IsAllowedDownloadUrl(url))
+            {
+                imageFailures.try_emplace(url, FailedImage{MaxAttempts});
+                return nullptr;
             }
         }
+        else if (failure->second.attempts >= MaxAttempts || Clock::now() < failure->second.retryAfter)
+            return nullptr;
 
-        imageDownloadTasks.clear();
-        _images.clear();
+        if (images.size() + imageDownloadTasks.size() >= MaxCachedTextures)
+        {
+            const auto oldest = std::ranges::min_element(images, {}, [](const auto& entry) {
+                return entry.second.lastUsedFrame;
+            });
+            // Never drop a texture referenced by a draw list in this frame, or
+            // displace one in use by the previously rendered changelog.
+            if (oldest == images.end() || oldest->second.lastUsedFrame >= frame - 1)
+                return nullptr;
+            images.erase(oldest);
+        }
+
+        if (failure == imageFailures.end())
+            failure = imageFailures.try_emplace(url).first;
+        ++failure->second.attempts;
+        auto task = imageDownloadTasks.try_emplace(url).first;
+        try
+        {
+            task->second = std::async(std::launch::async, &changelog::DownloadImageTexture,
+                                      url, std::cref(*config), g_pd3dDevice, downloadStop.get_token());
+        }
+        catch (...)
+        {
+            imageDownloadTasks.erase(task);
+            failure->second.retryAfter = Clock::now() + RetryDelay;
+            spdlog::warn("Could not start Markdown image task");
+        }
+        return nullptr;
     }
 
-    /**
-     * \brief Stops accepting new downloads and blocks until any in-flight ones finish.
-     *        Safe to call multiple times; safe to call even if nothing was ever downloaded.
-     */
+    void InvalidateDeviceResources()
+    {
+        downloadStop.request_stop();
+        for (auto& [url, task] : imageDownloadTasks)
+        {
+            task.wait();
+            imageFailures.erase(url); // cancellation is not a failed download
+        }
+        imageDownloadTasks.clear();
+        images.clear();
+        if (!shuttingDown)
+            downloadStop = std::stop_source{};
+    }
+
     void Shutdown()
     {
-        shuttingDown.store(true, std::memory_order_release);
+        shuttingDown = true;
         InvalidateDeviceResources();
+        imageFailures.clear();
     }
 
-    /**
-     * \brief Pulls the texture for the requested image to render.
-     * \param nfo Image info to fill out.
-     * \return True on success, false otherwise.
-     */
-    bool get_image(image_info& nfo) const override
+    bool get_image(image_info& nfo) override
     {
-        if (const OptionalD3DResource texture = const_cast<changelog*>(this)->GetImageTexture(m_img_href);
-            texture.has_value())
+        if (const auto* texture = GetImageTexture(m_img_href))
         {
-            const ImTextureID textureID = reinterpret_cast<ImTextureID>(texture.value().view.get());
-
-            nfo.texture_id = textureID;
-            nfo.size = {texture.value().width * 1.0f, texture.value().height * 1.0f};
+            nfo.texture_id = reinterpret_cast<ImTextureID>(texture->view.get());
+            nfo.size = {static_cast<float>(texture->width), static_cast<float>(texture->height)};
             nfo.uv0 = {0, 0};
             nfo.uv1 = {1, 1};
             nfo.col_tint = {1, 1, 1, 1};
@@ -338,14 +292,11 @@ struct changelog : imgui_md
         return false;
     }
 };
-
-namespace
-{
     // Function-local static: outlives main(), which is exactly why its image-download
     // tasks need an explicit Shutdown() call before curlpp/D3D teardown (see markdown::Shutdown).
     changelog& GetChangelogInstance()
     {
-        static changelog cl_render(G_ImageTextures);
+        static changelog cl_render;
         return cl_render;
     }
 }
@@ -354,9 +305,13 @@ namespace
  * \brief Parses a provided Markdown body string and renders it onto an ImGui widget.
  * \param markdown The Markdown document body.
  */
-void markdown::RenderChangelog(const std::string& markdown)
+void markdown::RenderChangelog(const std::string& markdown, const models::InstanceConfig& config)
 {
-    GetChangelogInstance().print(markdown.c_str(), markdown.c_str() + markdown.length());
+    auto& renderer = GetChangelogInstance();
+    renderer.CollectFinishedDownloads();
+    renderer.config = &config;
+    const auto clearConfig = sg::make_scope_guard([&renderer]() noexcept { renderer.config = nullptr; });
+    renderer.print(markdown.data(), markdown.data() + markdown.size());
 }
 
 void markdown::Shutdown()

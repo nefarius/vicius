@@ -30,6 +30,16 @@ public sealed class DateTimeOffsetConverterTests
     }
 
     [Fact]
+    public void Read_rejects_null()
+    {
+        JsonException error = Assert.Throws<JsonException>(() =>
+            JsonSerializer.Deserialize<DateTimeOffset>(
+                "null", new JsonSerializerOptions { Converters = { Converter } }));
+
+        Assert.Contains("A timestamp cannot be null.", error.Message);
+    }
+
+    [Fact]
     public void Read_rejects_values_outside_the_exact_format()
     {
         Assert.Throws<FormatException>(() =>

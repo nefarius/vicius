@@ -38,6 +38,7 @@ public sealed class BthPS3UpdatesEndpointTests : IClassFixture<ServerFactory>
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.True(response.Headers.CacheControl?.Public);
+        Assert.Contains("X-Vicius-OS-Architecture", response.Headers.Vary);
         Assert.Equal(TimeSpan.FromHours(1), response.Headers.CacheControl?.MaxAge);
         Assert.Null(request.Content);
         Assert.Equal(string.Empty, request.RequestUri?.Query);
@@ -73,16 +74,27 @@ public sealed class BthPS3UpdatesEndpointTests : IClassFixture<ServerFactory>
         Assert.Equal(expectedUrl, Assert.Single(manifest.Releases).DownloadUrl);
     }
 
-    [Fact]
-    public async Task Unknown_architecture_header_returns_404()
+    [Theory]
+    [InlineData("riscv64")]
+    [InlineData("64")]
+    [InlineData("x64,arm64")]
+    public async Task Unknown_architecture_header_returns_404_without_fetching_releases(string architecture)
     {
         HttpClient client = _factory.CreateClient();
         using HttpRequestMessage request = new(HttpMethod.Get, Path);
-        request.Headers.TryAddWithoutValidation("X-Vicius-OS-Architecture", "riscv64");
+        request.Headers.TryAddWithoutValidation("X-Vicius-OS-Architecture", architecture);
+        _factory.GitHub.FetchLatest = _ => throw new InvalidOperationException("Unexpected release lookup");
 
-        HttpResponseMessage response = await client.SendAsync(request);
-
-        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        try
+        {
+            using HttpResponseMessage response = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            Assert.Contains("X-Vicius-OS-Architecture", response.Headers.Vary);
+        }
+        finally
+        {
+            _factory.GitHub.FetchLatest = null;
+        }
     }
 
     [Fact]
@@ -213,6 +225,7 @@ public sealed class BthPS3UpdatesEndpointTests : IClassFixture<ServerFactory>
             "BthPS3 2.17.0",
             "<!-- hidden metadata -->\r\nVisible notes\r\n* Fix in https://github.com/nefarius/BthPS3/pull/187\r\n"
             + "**Full Changelog**: https://github.com/nefarius/BthPS3/compare/setup-v3.2.1-r1...setup-v3.3.1",
+            ("Nefarius_BthPS3_Drivers_x64_v2.17.0.txt", "https://example.test/BthPS3_x64.txt", 100),
             ("Nefarius_BthPS3_Drivers_x64_v2.17.0.msi", "https://example.test/BthPS3_x64.msi", 15163392),
             ("Nefarius_BthPS3_Drivers_arm64_v2.17.0.msi", "https://example.test/BthPS3_arm64.msi", 14000000),
             ("Nefarius_BthPS3_Drivers_x86_v2.17.0.msi", "https://example.test/BthPS3_x86.msi", 12000000));
