@@ -2,6 +2,7 @@
 #include "Common.h"
 #include "InstanceConfig.hpp"
 #include "Raii.h"
+#include "RegistrationScope.h"
 
 #include <winrt/base.h>
 
@@ -24,7 +25,8 @@ namespace
     }
 }
 
-std::expected<void, std::string> models::InstanceConfig::CreateScheduledTask(const std::string& launchArgs) const
+std::expected<void, std::string> models::InstanceConfig::CreateScheduledTask(
+    const std::string& launchArgs, const registration::RegistrationScope scope) const
 try
 {
     const winapi::ScopedComInit apartment(COINIT_APARTMENTTHREADED);
@@ -91,9 +93,22 @@ try
     winrt::com_ptr<IPrincipal> principal;
     if (const auto hr = task->get_Principal(principal.put()); FAILED(hr))
         return TaskError("Get task principal", hr);
-    if (const auto hr = principal->put_Id(_bstr_t(L"Author")); FAILED(hr))
-        return TaskError("Set task principal ID", hr);
-    if (const auto hr = principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN); FAILED(hr))
+
+    const bool machineWide = scope == registration::RegistrationScope::Machine;
+    const TASK_LOGON_TYPE logonType = machineWide ? TASK_LOGON_GROUP : TASK_LOGON_INTERACTIVE_TOKEN;
+    if (machineWide)
+    {
+        if (const auto hr = principal->put_Id(_bstr_t(L"Users")); FAILED(hr))
+            return TaskError("Set task principal ID", hr);
+        if (const auto hr = principal->put_GroupId(_bstr_t(registration::kBuiltinUsersGroupSid)); FAILED(hr))
+            return TaskError("Set task principal group", hr);
+    }
+    else
+    {
+        if (const auto hr = principal->put_Id(_bstr_t(L"Author")); FAILED(hr))
+            return TaskError("Set task principal ID", hr);
+    }
+    if (const auto hr = principal->put_LogonType(logonType); FAILED(hr))
         return TaskError("Set task logon type", hr);
     if (const auto hr = principal->put_RunLevel(TASK_RUNLEVEL_LUA); FAILED(hr))
         return TaskError("Set least-privilege task run level", hr);
@@ -103,10 +118,15 @@ try
         return TaskError("Get task settings", hr);
     if (const auto hr = settings->put_StartWhenAvailable(VARIANT_TRUE); FAILED(hr))
         return TaskError("Set start when available", hr);
+    if (machineWide)
+    {
+        if (const auto hr = settings->put_MultipleInstances(TASK_INSTANCES_PARALLEL); FAILED(hr))
+            return TaskError("Set parallel task instances", hr);
+    }
 
     winrt::com_ptr<IRegisteredTask> registered;
     if (const auto hr = root->RegisterTaskDefinition(name, task.get(), TASK_CREATE_OR_UPDATE,
-            {}, {}, TASK_LOGON_INTERACTIVE_TOKEN, _variant_t(L""), registered.put()); FAILED(hr))
+            {}, {}, logonType, _variant_t(L""), registered.put()); FAILED(hr))
         return TaskError("Register task definition", hr);
     return {};
 }
@@ -115,7 +135,8 @@ catch (const _com_error& error)
     return TaskError("Prepare Task Scheduler arguments", error.Error());
 }
 
-std::expected<void, std::string> models::InstanceConfig::RemoveScheduledTask() const
+std::expected<void, std::string> models::InstanceConfig::RemoveScheduledTask(
+    const registration::RegistrationScope scope) const
 try
 {
     const winapi::ScopedComInit apartment(COINIT_APARTMENTTHREADED);
@@ -131,6 +152,40 @@ try
         return TaskError("Get root task folder", hr);
 
     const _bstr_t name(ConvertAnsiToWide(appFilename).c_str());
+    if (scope == registration::RegistrationScope::CurrentUser)
+    {
+        winrt::com_ptr<IRegisteredTask> existing;
+        const auto getHr = root->GetTask(name, existing.put());
+        if (getHr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
+            return {};
+        if (FAILED(getHr))
+            return TaskError("Get scheduled task", getHr);
+
+        winrt::com_ptr<ITaskDefinition> definition;
+        if (const auto hr = existing->get_Definition(definition.put()); FAILED(hr))
+            return TaskError("Get scheduled task definition", hr);
+        winrt::com_ptr<IPrincipal> principal;
+        if (const auto hr = definition->get_Principal(principal.put()); FAILED(hr))
+            return TaskError("Get scheduled task principal", hr);
+
+        TASK_LOGON_TYPE logonType = TASK_LOGON_NONE;
+        if (const auto hr = principal->get_LogonType(&logonType); FAILED(hr))
+            return TaskError("Get scheduled task logon type", hr);
+        _bstr_t groupId;
+        if (const auto hr = principal->get_GroupId(groupId.GetAddress()); FAILED(hr))
+            return TaskError("Get scheduled task group", hr);
+
+        const bool machineWideTask = logonType == TASK_LOGON_GROUP ||
+            (groupId.length() > 0 &&
+             CompareStringOrdinal(groupId, -1, registration::kBuiltinUsersGroupSid, -1, TRUE) == CSTR_EQUAL);
+        if (machineWideTask)
+        {
+            spdlog::info("Leaving machine-wide Scheduled Task '{}' in place during per-user uninstall",
+                         appFilename);
+            return {};
+        }
+    }
+
     if (const auto hr = root->DeleteTask(name, 0); FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
         return TaskError("Delete scheduled task", hr);
     return {};

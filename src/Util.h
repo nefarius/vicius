@@ -116,6 +116,14 @@ namespace winapi
     [[nodiscard]] std::expected<bool, std::string> IsLightThemeActive();
 
     /**
+     * \brief Returns whether the current process token is an elevated Administrator or SYSTEM.
+     *
+     * Uses CheckTokenMembership against BUILTIN\Administrators so a split-token
+     * (unelevated) admin still reports false, while NT AUTHORITY\SYSTEM reports true.
+     */
+    [[nodiscard]] std::expected<bool, std::string> IsProcessElevated();
+
+    /**
      * \brief Reads the system accent color via DwmGetColorizationColor and converts it to
      *        a linear ImVec4 suitable for ImGui style colors. Falls back to the Win11
      *        Fluent default blue (#60CDFF dark / #0078D4 light) if DWM cannot supply a value.

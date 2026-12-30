@@ -3,6 +3,7 @@
 #include <atomic>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -10,6 +11,7 @@
 #include "UpdateResponse.hpp"
 #include "MergedConfig.hpp"
 #include "NAuthenticode.h"
+#include "../RegistrationScope.h"
 #include "../Util.h"
 #include "../Http.h"
 
@@ -404,22 +406,39 @@ namespace models
          */
         [[nodiscard]] bool HasTerminateProcessBeforeUpdate() const { return terminateProcessBeforeUpdate.has_value(); }
 
-        [[nodiscard]] std::expected<void, std::string> CreateScheduledTask(const std::string& launchArgs = NV_CLI_BACKGROUND) const;
+        [[nodiscard]] std::expected<void, std::string> CreateScheduledTask(
+            const std::string& launchArgs = NV_CLI_BACKGROUND,
+            registration::RegistrationScope scope = registration::RegistrationScope::CurrentUser) const;
 
-        [[nodiscard]] std::expected<void, std::string> RemoveScheduledTask() const;
+        [[nodiscard]] std::expected<void, std::string> RemoveScheduledTask(
+            registration::RegistrationScope scope = registration::RegistrationScope::CurrentUser) const;
 
         /**
-         * \brief Registers the updater executable in current users' autostart.
+         * \brief Confirms the running updater is installed on an administrator-protected
+         *        path on the Windows system drive, with no reparse points.
+         * \return Empty on success; unexpected error string on failure.
+         */
+        [[nodiscard]] std::expected<void, std::string> ValidateMachineWideRegistrationPath() const;
+
+        /**
+         * \brief Registers the updater executable in autostart for the given scope.
+         * \param scope Current-user HKCU Run, or machine-wide HKLM Run.
          * \param launchArgs Optional launch arguments when run at autostart.
+         *        When omitted, uses the scope default (`--autostart` or
+         *        `--autostart --no-scheduled-task`).
          * \return Empty on success; unexpected error string on failure.
          */
-        [[nodiscard]] std::expected<void, std::string> RegisterAutostart(const std::string& launchArgs = NV_CLI_AUTOSTART) const;
+        [[nodiscard]] std::expected<void, std::string> RegisterAutostart(
+            registration::RegistrationScope scope = registration::RegistrationScope::CurrentUser,
+            const std::optional<std::string>& launchArgs = std::nullopt) const;
 
         /**
-         * \brief Removes the autostart entry for the current user.
+         * \brief Removes the autostart entry for the given scope.
+         *        A missing value or key is treated as success so uninstall is idempotent.
          * \return Empty on success; unexpected error string on failure.
          */
-        [[nodiscard]] std::expected<void, std::string> RemoveAutostart() const;
+        [[nodiscard]] std::expected<void, std::string> RemoveAutostart(
+            registration::RegistrationScope scope = registration::RegistrationScope::CurrentUser) const;
 
         /**
          * \brief Extracts the embedded self-updater DLL resource into our own app as ADS.

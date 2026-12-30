@@ -391,6 +391,7 @@
     <ClInclude Include="NAuthenticode.h" />
     <ClInclude Include="pch.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="RegistrationScope.h" />
     <ClInclude Include="SetupPayload.h" />
     <ClInclude Include="UI.h" />
     <ClInclude Include="UniUtil.h" />
