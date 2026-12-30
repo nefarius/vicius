@@ -181,10 +181,9 @@ jobs:
           Set-Content -Path 'tests\e2e\include\sig\ViciusPostCustomizeMe.h' -Value $header
 
       # ── Compile E2E updater variants (x64 only) ────────────────────────────
-      # BuildProjectReferences=false reuses the selfupdater.dll produced by the
-      # production x64 build. WholeProgramOptimization=false skips LTCG for these
-      # throwaway test binaries. VcpkgManifestInstall/AutoBootstrap stay off
-      # because the production build already populated vcpkg_installed.
+      # Only the main E2E variant embeds a loopback-capable self-updater DLL.
+      # VcpkgManifestInstall/AutoBootstrap stay off because the production
+      # build already populated vcpkg_installed.
 
       - name: Build main E2E updater (NV_FLAGS_ALLOW_HTTP_DOWNLOAD, localhost URL)
         shell: pwsh
@@ -199,7 +198,7 @@ jobs:
             /p:UpdaterName="e2e_Main_Updater" `
             /p:CustomIncludes="$env:GITHUB_WORKSPACE\tests\e2e\include\main\" `
             /p:CI=true `
-            /p:BuildProjectReferences=false `
+            /p:ViciusSelfUpdaterAllowLoopbackHttp=true `
             /p:WholeProgramOptimization=false `
             /p:VcpkgManifestInstall=false `
             /p:VcpkgAutoBootstrap=false

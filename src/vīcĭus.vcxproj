@@ -183,7 +183,7 @@
       <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
-      <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\selfupdater.dll"</AdditionalOptions>
+      <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)selfupdater.dll"</AdditionalOptions>
     </ResourceCompile>
     <Manifest>
       <EnableDpiAwareness>PerMonitorHighDPIAware</EnableDpiAwareness>
@@ -209,7 +209,7 @@
       <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
-      <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\selfupdater.dll"</AdditionalOptions>
+      <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)selfupdater.dll"</AdditionalOptions>
     </ResourceCompile>
     <Manifest>
       <EnableDpiAwareness>PerMonitorHighDPIAware</EnableDpiAwareness>
@@ -235,7 +235,7 @@
       <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
-      <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\selfupdater.dll"</AdditionalOptions>
+      <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)selfupdater.dll"</AdditionalOptions>
     </ResourceCompile>
     <Manifest>
       <EnableDpiAwareness>PerMonitorHighDPIAware</EnableDpiAwareness>
@@ -265,7 +265,7 @@
       <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
-      <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\selfupdater.dll"</AdditionalOptions>
+      <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)selfupdater.dll"</AdditionalOptions>
     </ResourceCompile>
     <Manifest>
       <EnableDpiAwareness>PerMonitorHighDPIAware</EnableDpiAwareness>
@@ -295,7 +295,7 @@
       <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
-      <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\selfupdater.dll"</AdditionalOptions>
+      <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)selfupdater.dll"</AdditionalOptions>
     </ResourceCompile>
     <Manifest>
       <EnableDpiAwareness>PerMonitorHighDPIAware</EnableDpiAwareness>
@@ -325,7 +325,7 @@
       <AdditionalDependencies>runtimeobject.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;Rpcrt4.lib;Comctl32.lib;taskschd.lib;comsupp.lib;version.lib;crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;winmm.lib;dwmapi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
-      <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\selfupdater.dll"</AdditionalOptions>
+      <AdditionalOptions>/D SELF_UPDATER_PATH="selfupdater\$(PlatformShortName)\$(ViciusSelfUpdaterResourceSubdir)selfupdater.dll"</AdditionalOptions>
     </ResourceCompile>
     <Manifest>
       <EnableDpiAwareness>PerMonitorHighDPIAware</EnableDpiAwareness>
@@ -438,6 +438,19 @@
       <Project>{b96525f6-9e7d-4e69-ab16-3397492aee30}</Project>
     </ProjectReference>
   </ItemGroup>
+  <PropertyGroup Condition="'$(ViciusSelfUpdaterAllowLoopbackHttp)'=='true'">
+    <ViciusSelfUpdaterResourceSubdir>e2e\</ViciusSelfUpdaterResourceSubdir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(ViciusSelfUpdaterAllowLoopbackHttp)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>NV_SELF_UPDATER_ALLOW_LOOPBACK_HTTP;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup>
+    <Link>
+      <AdditionalOptions>/DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

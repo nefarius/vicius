@@ -6,22 +6,19 @@
 
 .DESCRIPTION
     run-e2e.ps1 only exercises the headless --silent-update path, which never touches
-    the WM_QUIT close handling, the changelog image-download task, or the setup
-    stop_source wiring in main.cpp. This script instead launches the interactive
+    the WM_QUIT close handling or the setup stop_source wiring in main.cpp.
+    This script instead launches the interactive
     updater, drives it to the wizard's "download and install" step via the E2E-only
     NV_E2E_AUTO_ADVANCE env var (main.cpp), polls until a background task (changelog
-    image fetch, release download, or child setup process) is genuinely in flight
-    against an artificially delayed server response, then posts WM_CLOSE to the main
+    release download or child setup process) is genuinely in flight, then posts WM_CLOSE to the main
     window -- exactly what a user clicking the titlebar X does -- and asserts the
     process exits within a bounded time with an explicitly allowlisted NV_*/clean
     shutdown exit code.
 
     Without the async-lifecycle fix, closing while a task is in flight risks either an
-    indefinite hang (dropping a not-yet-ready std::shared_future from std::async blocks
-    the destructor until the task completes) or a use-after-free (the changelog's
-    image-download task keeps calling into curl/D3D after curlpp::terminate() and
-    CleanupDeviceD3D() have already run). Bounded, crash-free exit with an expected
-    code is the pass criterion.
+    indefinite hang (dropping a not-yet-ready future from std::async blocks
+    the destructor until the task completes). Bounded, crash-free exit with an
+    expected code is the pass criterion.
 
 .PARAMETER MainBin
     Path to the main E2E updater binary (e2e_Main_Updater.exe), built with
@@ -86,16 +83,15 @@ Add-Type -Namespace ViciusE2E -Name Win32 -MemberDefinition @'
 '@
 
 function Find-MainWindow {
-    param([int] $ProcessId, [int] $TimeoutMs = 15000)
+    param([System.Diagnostics.Process] $Process, [int] $TimeoutMs)
 
-    $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
-    while ((Get-Date) -lt $deadline) {
-        $found = [IntPtr]::Zero
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not $Process.HasExited -and $timer.ElapsedMilliseconds -lt $TimeoutMs) {
         $callback = [ViciusE2E.Win32+EnumWindowsProc] {
             param([IntPtr]$hWnd, [IntPtr]$lParam)
             [uint32]$ownerPid = 0
             [void][ViciusE2E.Win32]::GetWindowThreadProcessId($hWnd, [ref]$ownerPid)
-            if ($ownerPid -eq $ProcessId -and [ViciusE2E.Win32]::IsWindowVisible($hWnd)) {
+            if ($ownerPid -eq $Process.Id -and [ViciusE2E.Win32]::IsWindowVisible($hWnd)) {
                 $script:found = $hWnd
                 return $false
             }
@@ -111,7 +107,9 @@ function Find-MainWindow {
 
 function Send-WmClose {
     param([IntPtr] $HWnd)
-    [void][ViciusE2E.Win32]::PostMessageW($HWnd, [ViciusE2E.Win32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+    if (-not [ViciusE2E.Win32]::PostMessageW($HWnd, [ViciusE2E.Win32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)) {
+        throw 'Posting WM_CLOSE failed.'
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -136,6 +134,7 @@ function Start-E2EServer {
     $env:E2E_ARTIFACTS_DIR = $ArtifactsDir
     $env:ASPNETCORE_URLS   = 'http://localhost:5200'
     $env:ASPNETCORE_ENVIRONMENT = 'Development'
+    ${env:Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics} = 'Information'
 
     $serverDll = Join-Path $ServerDir 'bin' 'Release' 'net10.0' 'server.dll'
 
@@ -182,36 +181,37 @@ function Stop-E2EServer([System.Diagnostics.Process] $job) {
 
 # ---------------------------------------------------------------------------
 # Readiness polling: wait for explicit evidence that the targeted background
-# task has started (log marker and/or child process), rather than a fixed sleep.
+# task has started (server request or live child process), rather than a fixed sleep.
 # ---------------------------------------------------------------------------
 
 function Wait-LifecycleReady {
     param(
         [System.Diagnostics.Process] $Process,
-        [string] $LogFile,
-        [string] $ReadyLogContains = '',
-        [switch] $ReadyAnyChildProcess,  # setup is launched from a GetTempFileName path, not setup.exe
-        [int]    $TimeoutMs = 15000
+        [string] $ReadyRequestPattern = '',
+        [switch] $ReadyAnyChildProcess,  # setup is launched from a per-download staging directory
+        [int]    $TimeoutMs
     )
 
-    if (-not $ReadyLogContains -and -not $ReadyAnyChildProcess) {
-        throw 'Wait-LifecycleReady requires ReadyLogContains and/or ReadyAnyChildProcess'
+    if ([bool]$ReadyRequestPattern -eq [bool]$ReadyAnyChildProcess) {
+        throw 'Wait-LifecycleReady requires exactly one readiness condition.'
     }
 
-    $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
-    while ((Get-Date) -lt $deadline) {
+    $serverLog = Join-Path $LogDir 'server.stdout.txt'
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($timer.ElapsedMilliseconds -lt $TimeoutMs) {
         if ($Process.HasExited) {
             return @{ Ready = $false; Reason = "Process exited before readiness (exit code $($Process.ExitCode))" }
         }
 
-        if ($ReadyLogContains -and (Test-Path -LiteralPath $LogFile)) {
-            if (Select-String -LiteralPath $LogFile -Pattern $ReadyLogContains -SimpleMatch -Quiet) {
-                return @{ Ready = $true; Reason = "log marker '$ReadyLogContains'" }
+        if ($ReadyRequestPattern) {
+            if (Select-String -LiteralPath $serverLog -Pattern $ReadyRequestPattern -Quiet) {
+                return @{ Ready = $true; Reason = 'the server received the delayed artifact request' }
             }
         }
 
         if ($ReadyAnyChildProcess) {
-            $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Process.Id)" -ErrorAction SilentlyContinue)
+            $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Process.Id)" `
+                -OperationTimeoutSec 5 -ErrorAction SilentlyContinue)
             if ($children.Count -gt 0) {
                 return @{ Ready = $true; Reason = "child process '$($children[0].Name)' (PID $($children[0].ProcessId))" }
             }
@@ -220,11 +220,8 @@ function Wait-LifecycleReady {
         Start-Sleep -Milliseconds 100
     }
 
-    $wanted = @(
-        $(if ($ReadyLogContains) { "log marker '$ReadyLogContains'" }),
-        $(if ($ReadyAnyChildProcess) { 'any child process' })
-    ) | Where-Object { $_ }
-    return @{ Ready = $false; Reason = "Timed out after ${TimeoutMs}ms waiting for $($wanted -join ' or ')" }
+    $wanted = if ($ReadyRequestPattern) { 'the delayed artifact request' } else { 'a child process' }
+    return @{ Ready = $false; Reason = "Timed out after ${TimeoutMs}ms waiting for $wanted" }
 }
 
 # ---------------------------------------------------------------------------
@@ -239,9 +236,10 @@ function Invoke-LifecycleScenario {
         [string]   $ExeName,
         [hashtable]$Sidecar,
         [int[]]    $ExpectedExitCodes,      # allowlisted NV_*/clean shutdown codes for this scenario
-        [string]   $ReadyLogContains = '',  # log substring proving the target task started
-        [switch]   $ReadyAnyChildProcess,   # any child of the updater (setup is a temp-named PE)
-        [int]      $ReadyTimeoutMs = 15000, # fail if readiness evidence never appears
+        [string]   $ReadyRequestPattern = '',
+        [switch]   $ReadyAnyChildProcess,
+        [int]      $WindowTimeoutMs = 20000,
+        [int]      $ReadyTimeoutMs = 20000, # fail if readiness evidence never appears
         [int]      $BoundedExitTimeoutMs,   # process must exit within this long after WM_CLOSE
         [hashtable]$ExtraEnv = @{}
     )
@@ -266,6 +264,7 @@ function Invoke-LifecycleScenario {
         $prevEnv[$k] = [System.Environment]::GetEnvironmentVariable($k)
         [System.Environment]::SetEnvironmentVariable($k, $ExtraEnv[$k])
     }
+    $prevEnv['NV_E2E_AUTO_ADVANCE'] = $env:NV_E2E_AUTO_ADVANCE
     [System.Environment]::SetEnvironmentVariable('NV_E2E_AUTO_ADVANCE', '1')
 
     $result = @{ Name = $Name; Passed = $false; Note = '' }
@@ -273,23 +272,26 @@ function Invoke-LifecycleScenario {
     try {
         $proc = Start-Process `
             -FilePath $exePath `
-            -ArgumentList '--force-local-version', '0.0.1', '--ignore-busy-state',
+            -ArgumentList '--force-local-version', '0.0.1', '--ignore-busy-state', '--skip-self-update',
                           '--log-to-file', $logFile, '--log-level', 'debug' `
             -PassThru -NoNewWindow
 
         try {
             Write-Host "  Launched PID $($proc.Id); waiting for main window..."
-            $hwnd = Find-MainWindow -ProcessId $proc.Id -TimeoutMs 15000
+            $hwnd = Find-MainWindow -Process $proc -TimeoutMs $WindowTimeoutMs
             if ($hwnd -eq [IntPtr]::Zero) {
-                $result.Note = 'Main window never appeared'
+                $result.Note = if ($proc.HasExited) {
+                    "Process exited before its main window appeared (exit code $($proc.ExitCode))"
+                } else {
+                    "Main window did not appear within ${WindowTimeoutMs}ms"
+                }
                 return $result
             }
 
             Write-Host "  Window found; polling for background-task readiness..."
             $readyParams = @{
                 Process             = $proc
-                LogFile             = $logFile
-                ReadyLogContains    = $ReadyLogContains
+                ReadyRequestPattern = $ReadyRequestPattern
                 TimeoutMs           = $ReadyTimeoutMs
             }
             if ($ReadyAnyChildProcess) { $readyParams.ReadyAnyChildProcess = $true }
@@ -315,7 +317,6 @@ function Invoke-LifecycleScenario {
 
             if (-not $exited) {
                 $result.Note = "Did not exit within ${BoundedExitTimeoutMs}ms of WM_CLOSE (hang) - killing"
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
                 return $result
             }
 
@@ -346,15 +347,23 @@ function Invoke-LifecycleScenario {
         finally {
             if (-not $proc.HasExited) {
                 Write-Warning "  Scenario '$Name' left the process running; force-killing."
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                try {
+                    $proc.Kill($true)
+                    [void]$proc.WaitForExit(5000)
+                } catch {
+                    if (-not $proc.HasExited) { Write-Warning "Could not stop updater PID $($proc.Id): $_" }
+                }
             }
         }
+    }
+    catch {
+        $result.Note = $_.Exception.Message
+        return $result
     }
     finally {
         foreach ($k in $prevEnv.Keys) {
             [System.Environment]::SetEnvironmentVariable($k, $prevEnv[$k])
         }
-        [System.Environment]::SetEnvironmentVariable('NV_E2E_AUTO_ADVANCE', $null)
         Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
@@ -363,31 +372,31 @@ function Invoke-LifecycleScenario {
 # Main
 # ---------------------------------------------------------------------------
 
-$serverJob = Start-E2EServer
-
+$serverJob = $null
+$previousHostingDiagnostics = ${env:Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics}
 try {
-    # Server delays both the changelog image and the release artifact by 8s
-    # (E2ELifecycleEndpoint.cs). Poll until the updater log shows the release
-    # download has started — at that point the delayed HTTP transfer (and the
-    # in-flight image fetch started from the same summary) are genuinely running.
+    $serverJob = Start-E2EServer
+
+    # The server delays the artifact response by 8s (E2ELifecycleEndpoint.cs).
+    # The changelog image fetch now requires HTTPS, so only the release download
+    # reaches this HTTP fixture. The server request log proves it is in flight.
     # Closing then must exit well under the remaining delay via cooperative abort.
     # Expected exit: ERROR_SUCCESS (0) — WM_CLOSE -> WM_DESTROY -> PostQuitMessage(0)
     # leaves main.cpp's status at its ERROR_SUCCESS default when no wizard status
     # was posted first.
     $results.Add((Invoke-LifecycleScenario `
-        -Name 'CloseDuringDownloadAndImageFetch' `
+        -Name 'CloseDuringDownload' `
         -ExeName 'e2e_LifecycleDownload_Updater.exe' `
         -Sidecar @{
             Name    = 'e2e_LifecycleDownload_Updater.json'
             Content = '{"instance":{"serverUrlTemplate":"http://localhost:5200/api/e2e/Lifecycle/updates.json"}}'
         } `
         -ExpectedExitCodes @(0) `
-        -ReadyLogContains 'Starting release download from' `
-        -ReadyTimeoutMs 15000 `
+        -ReadyRequestPattern 'Request starting \S+ GET \S+/api/e2e/artifacts/payload\.zip\?delayMs=8000(?:\s|$)' `
         -BoundedExitTimeoutMs 7000))
 
     # setup.exe sleeps for E2E_EXIT_DELAY_MS (inherited) before exiting. Poll until
-    # the child setup process is actually running (or the launch log marker appears),
+    # the child setup process is actually running,
     # then close — the cooperative stop_source must cut the wait short well before
     # the 8s sleep elapses. Expected exit: ERROR_SUCCESS (0) for the same
     # PostQuitMessage path; NV_S_CLOSED_WHILE_UPDATER_RUNNING (208) is also allowed
@@ -400,14 +409,13 @@ try {
             Content = '{"instance":{"serverUrlTemplate":"http://localhost:5200/api/e2e/LifecycleSetup/updates.json"}}'
         } `
         -ExpectedExitCodes @(0, 208) `
-        -ReadyLogContains 'Setup process launched successfully' `
         -ReadyAnyChildProcess `
-        -ReadyTimeoutMs 20000 `
         -BoundedExitTimeoutMs 5000 `
         -ExtraEnv @{ E2E_EXIT_DELAY_MS = '8000' }))
 }
 finally {
     Stop-E2EServer $serverJob
+    ${env:Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics} = $previousHostingDiagnostics
 }
 
 # ---------------------------------------------------------------------------

@@ -51,7 +51,7 @@ void models::InstanceConfig::TryDisplayErrorDialog(const std::string& header, co
     {
         spdlog::debug("Error fallback URL ({}) is set, invoking open action", remote.instance.value().errorFallbackUrl.value());
 
-        ShellExecuteA(nullptr, "open", remote.instance.value().errorFallbackUrl.value().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        (void)winapi::OpenExternalUrl(*remote.instance->errorFallbackUrl);
     }
 
     int nClickedButton;
@@ -111,12 +111,12 @@ void models::InstanceConfig::TryDisplayUACDialog(bool force) const
     }
 }
 
-std::expected<void, std::string> models::InstanceConfig::ShowUserOptionsDialog()
+std::expected<void, models::UpdaterFailure> models::InstanceConfig::ShowUserOptionsDialog()
 {
     const auto disabled = AreUpdatesDisabled();
     if (!disabled)
     {
-        return std::unexpected(disabled.error());
+        return std::unexpected(UpdaterFailure{NV_E_SHOW_OPTIONS_FAILED, disabled.error()});
     }
 
     const std::wstring windowTitle = ConvertAnsiToWide(merged.windowTitle);
@@ -169,15 +169,15 @@ std::expected<void, std::string> models::InstanceConfig::ShowUserOptionsDialog()
     if (FAILED(hrDialog))
     {
         spdlog::error("ShowUserOptionsDialog: TaskDialogIndirect failed: {:#x}", static_cast<unsigned>(hrDialog));
-        return std::unexpected(
-            std::format("Failed to display options dialog (HRESULT {:#x})", static_cast<unsigned>(hrDialog)));
+        return std::unexpected(UpdaterFailure{NV_E_SHOW_OPTIONS_FAILED,
+            std::format("Failed to display options dialog (HRESULT {:#x})", static_cast<unsigned>(hrDialog))});
     }
 
     if (*disabled && clicked == kEnableButtonId)
     {
         if (const auto r = SetUpdatesDisabled(false); !r)
         {
-            return std::unexpected(r.error());
+            return std::unexpected(UpdaterFailure{NV_E_UPDATES_DISABLED_WRITE_FAILED, r.error()});
         }
     }
 

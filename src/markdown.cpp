@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "Util.h"
 #include "Http.h"
 #include "imgui_md.h"
 
@@ -114,14 +115,7 @@ struct changelog : imgui_md
 
                     if (ImGui::IsMouseReleased(0))
                     {
-                        ShellExecuteA(
-                            nullptr,
-                            "open",
-                            real_h_ref.c_str(),
-                            nullptr,
-                            nullptr,
-                            SW_SHOWNORMAL
-                            );
+                        (void)winapi::OpenExternalUrl(real_h_ref);
                     }
                 }
             }
@@ -169,14 +163,7 @@ struct changelog : imgui_md
 
     void open_url() const override
     {
-        ShellExecuteA(
-            nullptr,
-            "open",
-            m_href.c_str(),
-            nullptr,
-            nullptr,
-            SW_SHOWNORMAL
-            );
+        (void)winapi::OpenExternalUrl(m_href);
     }
 
     // ReSharper disable once CppMemberFunctionMayBeStatic

@@ -3,33 +3,161 @@
 #include "Util.h"
 #include "InstanceConfig.hpp"
 #include "NAuthenticode.h"
+#include "Raii.h"
+
+#include <sddl.h>
 
 namespace
 {
     constexpr DWORD kTemporaryReadyWaitMs = 30000;
 
+    std::string PathForLog(const std::filesystem::path& path)
+    {
+        const auto text = path.u8string();
+        return {text.begin(), text.end()};
+    }
+
+    std::expected<std::pair<std::string_view, std::string_view>, std::string> ParseAdditionalHeader(
+        std::string_view argument)
+    {
+        const auto separator = argument.find('=');
+        if (separator == std::string_view::npos || separator == 0)
+            return std::unexpected("expected NAME=VALUE");
+
+        const auto name = argument.substr(0, separator);
+        const auto value = argument.substr(separator + 1);
+        const auto isToken = [](unsigned char c)
+        {
+            return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
+        };
+        if (!std::ranges::all_of(name, isToken) ||
+            std::ranges::any_of(value, [](unsigned char c) { return (c < 0x20 && c != '\t') || c == 0x7f; }))
+            return std::unexpected("invalid header characters");
+
+        return std::pair{name, value};
+    }
+
+    std::wstring QuoteWideArgument(std::wstring_view arg)
+    {
+        std::wstring result(1, L'"');
+        size_t backslashes = 0;
+        for (const wchar_t c : arg)
+        {
+            if (c == L'\\')
+            {
+                ++backslashes;
+                continue;
+            }
+            result.append(c == L'"' ? 2 * backslashes + 1 : backslashes, L'\\');
+            result += c;
+            backslashes = 0;
+        }
+        result.append(2 * backslashes, L'\\');
+        result += L'"';
+        return result;
+    }
+
+    std::expected<std::filesystem::path, std::string> CreatePrivateUpdaterDirectory()
+    {
+        std::error_code ec;
+        const auto temporaryRoot = std::filesystem::temp_directory_path(ec);
+        if (ec)
+            return std::unexpected(std::format("Could not resolve the temporary directory: {}", ec.message()));
+        const auto root = std::filesystem::canonical(temporaryRoot, ec);
+        if (ec)
+            return std::unexpected(std::format("Could not resolve the temporary directory: {}", ec.message()));
+
+        HANDLE rawToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken))
+            return std::unexpected(std::format("OpenProcessToken failed: {}", winapi::GetLastErrorStdStr()));
+        const winapi::UniqueHandle token(rawToken);
+        DWORD length = 0;
+        if (GetTokenInformation(token.get(), TokenUser, nullptr, 0, &length) ||
+            GetLastError() != ERROR_INSUFFICIENT_BUFFER || length < sizeof(TOKEN_USER))
+            return std::unexpected("Could not determine the size of the current user SID");
+        std::vector<BYTE> buffer(length);
+        if (!GetTokenInformation(token.get(), TokenUser, buffer.data(), length, &length))
+            return std::unexpected(std::format("GetTokenInformation failed: {}", winapi::GetLastErrorStdStr()));
+        LPWSTR sid = nullptr;
+        if (!ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(buffer.data())->User.Sid, &sid))
+            return std::unexpected(std::format("ConvertSidToStringSidW failed: {}", winapi::GetLastErrorStdStr()));
+        const auto freeSid = sg::make_scope_guard([sid]() noexcept { LocalFree(sid); });
+
+        // Protect the DACL from inheritance and grant access only to this user and SYSTEM.
+        const auto acl = std::format(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{})", sid);
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &descriptor, nullptr))
+            return std::unexpected(std::format("Could not build the temporary directory ACL: {}", winapi::GetLastErrorStdStr()));
+        const auto freeDescriptor = sg::make_scope_guard([descriptor]() noexcept { LocalFree(descriptor); });
+        SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+
+        const winapi::UniqueHandle rootHandle(CreateFileW(root.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+        DWORD volumeFlags = 0;
+        if (!rootHandle || !GetVolumeInformationByHandleW(rootHandle.get(), nullptr, 0, nullptr, nullptr,
+                                                        &volumeFlags, nullptr, 0))
+            return std::unexpected(std::format("Could not inspect the temporary volume: {}", winapi::GetLastErrorStdStr()));
+        if (!(volumeFlags & FILE_PERSISTENT_ACLS))
+            return std::unexpected("The temporary volume does not support private directories");
+
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            GUID id{};
+            wchar_t name[39]{};
+            constexpr int nameSize = static_cast<int>(std::size(name));
+            if (FAILED(CoCreateGuid(&id)) || StringFromGUID2(id, name, nameSize) != nameSize)
+                return std::unexpected("Could not generate a unique temporary updater directory name");
+            auto directory = root / (std::wstring(L"Vicius-updater-") + name);
+            if (CreateDirectoryW(directory.c_str(), &security))
+                return directory;
+            const auto error = GetLastError();
+            if (error != ERROR_ALREADY_EXISTS)
+                return std::unexpected(std::format("Could not create the temporary updater directory: {}",
+                                                   winapi::GetLastErrorStdStr(error)));
+        }
+        return std::unexpected("Could not reserve a unique temporary updater directory");
+    }
+
+    void ScheduleTemporaryRemoval(const std::filesystem::path& path)
+    {
+        if (!MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT))
+        {
+            const auto error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+                spdlog::warn("Could not schedule removal of {}: {}", PathForLog(path), winapi::GetLastErrorStdStr(error));
+        }
+    }
+
+    void CleanTemporaryDirectory(const std::filesystem::path& directory)
+    {
+        if (directory.empty())
+            return;
+        // This is a per-run directory. Never recurse or remove its parent.
+        std::error_code ec;
+        std::filesystem::remove(directory, ec);
+        if (ec)
+        {
+            spdlog::warn("Could not remove temporary directory {}: {}", PathForLog(directory), ec.message());
+            ScheduleTemporaryRemoval(directory);
+        }
+    }
+
+    void CleanTemporaryFile(const std::filesystem::path& file)
+    {
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+        if (ec)
+        {
+            spdlog::warn("Could not remove temporary file {}: {}", PathForLog(file), ec.message());
+            ScheduleTemporaryRemoval(file);
+        }
+    }
+
     std::expected<std::string, std::string> HashFileContents(const std::filesystem::path& path)
     {
-        std::ifstream stream(path, std::ios::binary);
-        if (!stream.is_open())
-        {
-            return std::unexpected(std::format("Failed to open {}", path.string()));
-        }
-
-        SHA256 hash;
-        constexpr std::size_t chunkSize = 4 * 1024;
-        std::vector<char> buffer(chunkSize);
-        while (stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size())) || stream.gcount() > 0)
-        {
-            hash.add(buffer.data(), static_cast<size_t>(stream.gcount()));
-        }
-
-        if (stream.bad())
-        {
-            return std::unexpected(std::format("Failed to read {}", path.string()));
-        }
-
-        return hash.getHash();
+        return crypto::HashFile(path, models::ChecksumAlgorithm::SHA256);
     }
 }
 
@@ -110,9 +238,10 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
 #if !defined(NV_FLAGS_NO_SERVER_URL_RESOURCE)
     // grab our backend URL from string resource
     std::string idsServerUrl(NV_API_URL_MAX_CHARS, '\0');
-    if (LoadStringA(hInstance, IDS_STRING_SERVER_URL, idsServerUrl.data(), NV_API_URL_MAX_CHARS - 1))
+    if (const int length = LoadStringA(hInstance, IDS_STRING_SERVER_URL, idsServerUrl.data(), NV_API_URL_MAX_CHARS);
+        length > 0)
     {
-        serverUrlTemplate = idsServerUrl;
+        serverUrlTemplate.assign(idsServerUrl.data(), static_cast<size_t>(length));
     }
     else
     {
@@ -144,21 +273,21 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
     spdlog::debug("channel = `{}`", channel);
 
     this->appPath = util::GetImageBasePathW();
-    spdlog::debug("appPath = {}", appPath);
+    spdlog::debug("appPath = {}", PathForLog(appPath));
 
     //
     // Main module checks
     // 
 
-    const std::regex renamingIssuePattern(R"((\.exe){2,}$)", std::regex_constants::icase);
+    const std::wregex renamingIssuePattern(LR"((\.exe){2,}$)", std::regex_constants::icase);
 
     /*
      * Catches a common issue with renaming the file thanks to Windows
      * Explorers' idiotic default settings of hiding the file extension
      **/
-    if (std::regex_match(this->appPath.string(), renamingIssuePattern))
+    if (std::regex_match(this->appPath.native(), renamingIssuePattern))
     {
-        spdlog::error("Mangled module name detected (appPath: {})", this->appPath.string());
+        spdlog::error("Mangled module name detected (appPath: {})", PathForLog(appPath));
         if (abortError)
         {
             *abortError = NV_E_INVALID_MODULE_NAME;
@@ -233,14 +362,19 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
         const auto parentProcessId = nefarius::winapi::GetParentProcessID(GetCurrentProcessId());
         spdlog::debug("parentProcessId = {}", parentProcessId.value_or(0));
 
-        const auto parentPath = nefarius::winapi::GetProcessFullPath<std::string>(parentProcessId.value_or(0));
-        if (!parentPath)
+        const winapi::UniqueHandle parent(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                                      parentProcessId.value_or(0)));
+        std::wstring parentPath(32768, L'\0');
+        DWORD parentPathLength = static_cast<DWORD>(parentPath.size());
+        if (!parent || !QueryFullProcessImageNameW(parent.get(), 0, parentPath.data(), &parentPathLength))
         {
-            failHandoff("Temporary copy could not resolve its live parent process");
+            failHandoff(std::format("Temporary copy could not resolve its live parent process: {}",
+                                    winapi::GetLastErrorStdStr()));
             return;
         }
 
-        const auto parentImage = std::filesystem::path(std::get<std::string>(parentPath.value()));
+        parentPath.resize(parentPathLength);
+        const auto parentImage = std::filesystem::path(parentPath);
         const auto parentHash = HashFileContents(parentImage);
         if (!parentHash)
         {
@@ -264,7 +398,7 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
 
         this->parentAppPath = parentImage;
         this->isTemporaryCopy = true;
-        spdlog::info("Temporary copy verified against parent {}", parentAppPath->string());
+        spdlog::info("Temporary copy verified against parent {}", PathForLog(*parentAppPath));
     }
 
     spdlog::debug("isTemporaryCopy = {}", this->isTemporaryCopy);
@@ -308,12 +442,12 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
     }
     catch (const std::exception& e)
     {
-        spdlog::error("Failed to determine app version from {}: {}", appPath.string(), e.what());
+        spdlog::error("Failed to determine app version from {}: {}", PathForLog(appPath), e.what());
         appVersion = semver::version{0, 0, 0};
     }
     spdlog::debug("appVersion = {}", appVersion.str());
 
-    appFilename = appPath.stem().string();
+    appFilename = ConvertWideToANSI(appPath.stem().native());
     spdlog::debug("appFilename = {}", appFilename);
 
     filenameRegex = NV_FILENAME_REGEX;
@@ -323,66 +457,44 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
     spdlog::debug("authority = {}", magic_enum::enum_name(authority));
 
     // parse optional additional HTTP headers
-    for (auto& param : cmdl.params("add-header"))
+    for (const auto& param : cmdl.params("add-header"))
     {
-        std::string kvp = param.second;
-        std::ranges::replace(kvp, '=', ' ');
-        std::stringstream keyValue(kvp);
-
-        std::string name, value;
-        keyValue >> name;
-        keyValue >> value;
-
-        additionalHeaders.insert(std::make_pair(name, value));
+        const auto header = ParseAdditionalHeader(param.second);
+        if (!header)
+        {
+            spdlog::warn("Ignoring --add-header argument: {}", header.error());
+            continue;
+        }
+        additionalHeaders.emplace(std::string(header->first), std::string(header->second));
     }
 
     //
     // Capture the updater's own Authenticode signature (used for FromUpdaterBinary publisher pinning).
     // We do NOT pass WTD_LIFETIME_SIGNING_FLAG so that time-stamped certs remain valid after expiry.
     //
-    if (!NVerifyFileSignature(appPath.wstring().c_str(), &appSigInfo))
+    if (const auto cert = crypto::VerifyAuthenticode(appPath); cert)
     {
-        switch (appSigInfo.lValidationResult)
+        if (auto info = crypto::ExtractSignatureInformation(cert->get()); info)
         {
-            case TRUST_E_NOSIGNATURE:
-                spdlog::info("Updater executable {} is not signed (FromUpdaterBinary pinning unavailable)",
-                             appPath.string());
-                break;
-            default:
-                spdlog::warn("Updater executable {} signature validation returned {:#x}",
-                             appPath.string(), static_cast<unsigned long>(appSigInfo.lValidationResult));
-                break;
-        }
-        isUpdaterSigned = false;
-    }
-    else
-    {
-        // Extract extended cert info for subjectName comparison
-        if (crypto::ExtractSignatureInformation(appPath.wstring().c_str(), &appCertInfo))
-        {
+            appCertInfo = std::move(*info);
             isUpdaterSigned = true;
-            spdlog::info("Updater executable is signed; subject='{}'",
-                         appCertInfo.SubjectName
-                             ? ConvertWideToANSI(std::wstring(appCertInfo.SubjectName))
-                             : "(unknown)");
         }
         else
-        {
-            spdlog::warn("Updater is signed but cert info could not be extracted");
-            isUpdaterSigned = false;
-        }
+            spdlog::warn("Could not read the updater's verified signing certificate: {}", info.error());
     }
+    else if (crypto::IsUnsignedAuthenticodeStatus(cert.error()))
+        spdlog::info("Updater executable is unsigned; FromUpdaterBinary pinning is unavailable");
+    else
+        spdlog::warn("Updater executable signature validation returned {:#x}",
+                     static_cast<unsigned long>(cert.error()));
 
     //
     // Merge from config file, if available
     //
 
 #if !defined(NV_FLAGS_NO_CONFIG_FILE)
-    const auto configFileName = std::format("{}.json", appFilename);
-    // ReSharper disable once CppTooWideScopeInitStatement
-    auto configFile = (!isTemporaryCopy || !parentAppPath.has_value())
-                          ? appPath.parent_path() / configFileName
-                          : parentAppPath.value().parent_path() / configFileName;
+    auto configFile = parentAppPath.value_or(appPath);
+    configFile.replace_extension(L".json");
 
     if (exists(configFile))
     {
@@ -453,14 +565,14 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
         catch (...)
         {
             // invalid config, too bad
-            spdlog::error("Couldn't deserialize contents of {}", configFile);
+            spdlog::error("Couldn't deserialize contents of {}", PathForLog(configFile));
         }
 
         configFileStream.close();
     }
     else
     {
-        spdlog::info("No local configuration found at {}", configFile);
+        spdlog::info("No local configuration found at {}", PathForLog(configFile));
     }
 #endif
 
@@ -505,13 +617,15 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
     // File name extraction
     //
 
-    std::regex productRegex(filenameRegex, std::regex_constants::icase);
-    auto matchesBegin = std::sregex_iterator(appFilename.begin(), appFilename.end(), productRegex);
-    auto matchesEnd = std::sregex_iterator();
-
-    if (matchesBegin != matchesEnd)
+    try
     {
-        if (const std::smatch& match = *matchesBegin; match.size() == 3)
+        const std::regex productRegex(filenameRegex, std::regex_constants::icase);
+        std::smatch match;
+        if (!std::regex_search(appFilename, match, productRegex))
+        {
+            spdlog::info("Regex {} didn't match anything on {}", filenameRegex, appFilename);
+        }
+        else if (match.size() == 3)
         {
             manufacturer = match[ 1 ];
             product = match[ 2 ];
@@ -523,9 +637,9 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
             spdlog::warn("Unexpected match size using regex {} on {}", filenameRegex, appFilename);
         }
     }
-    else
+    catch (const std::regex_error& e)
     {
-        spdlog::info("Regex {} didn't match anything on {}", filenameRegex, appFilename);
+        spdlog::warn("Invalid instance.filenameRegex; using the updater filename: {}", e.what());
     }
 
     // first try to build "manufacturer/product", then "manufacturer/product/channel" and
@@ -539,7 +653,17 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
                         : std::format("{}/{}", channel, appFilename);
     spdlog::debug("tenantSubPath = {}", tenantSubPath);
 
-    updateRequestUrl = std::vformat(serverUrlTemplate, std::make_format_args(tenantSubPath));
+    try
+    {
+        updateRequestUrl = std::vformat(serverUrlTemplate, std::make_format_args(tenantSubPath));
+    }
+    catch (const std::format_error& e)
+    {
+        spdlog::error("Invalid instance.serverUrlTemplate: {}", e.what());
+        if (abortError)
+            *abortError = isTemporaryCopy ? NV_E_TEMPORARY_HANDOFF : NV_E_INVALID_PARAMETERS;
+        return;
+    }
     spdlog::debug("updateRequestUrl = {}", updateRequestUrl);
 
     fallbackUpdateRequestUrls.clear();
@@ -553,9 +677,9 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
             {
                 fallbackUpdateRequestUrls.push_back(std::vformat(tpl, std::make_format_args(tenantSubPath)));
             }
-            catch (const std::exception& e)
+            catch (const std::format_error& e)
             {
-                spdlog::error("Failed to render fallback URL template '{}', error: {}", tpl, e.what());
+                spdlog::warn("Ignoring invalid instance.fallbackServerUrlTemplates entry: {}", e.what());
             }
         }
     }
@@ -563,16 +687,6 @@ models::InstanceConfig::InstanceConfig(HINSTANCE hInstance, argh::parser& cmdl, 
 
 models::InstanceConfig::~InstanceConfig()
 {
-    if (appSigInfo.lValidationResult == ERROR_SUCCESS)
-    {
-        NCertFreeSigInfo(&appSigInfo);
-    }
-
-    if (isUpdaterSigned)
-    {
-        crypto::FreeSignatureInformation(&appCertInfo);
-    }
-
     if (temporaryReadyEvent)
     {
         CloseHandle(temporaryReadyEvent);
@@ -609,15 +723,8 @@ models::InstanceConfig::~InstanceConfig()
             continue;
         }
 
-        // delete local setup copy
-        if (DeleteFileA(release.localTempFilePath.string().c_str()) == FALSE)
-        {
-            spdlog::warn("Failed to delete temporary file {}, error {:#x}, message {}", release.localTempFilePath,
-                         GetLastError(), winapi::GetLastErrorStdStr());
-
-            // try to get rid of it on next reboot
-            MoveFileExA(release.localTempFilePath.string().c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-        }
+        CleanTemporaryFile(release.localTempFilePath);
+        CleanTemporaryDirectory(release.localTempFilePath.parent_path());
     }
 
     if (customIconBig)   { DestroyIcon(customIconBig);   customIconBig   = nullptr; }
@@ -813,7 +920,9 @@ std::expected<bool, std::string> models::InstanceConfig::IsInstalledVersionOutda
         {
             spdlog::debug("Running product detection via file version");
             const auto cfg = merged.GetFileVersionConfig();
-            const auto filePath = RenderInjaTemplate(cfg.input, cfg.data);
+            const auto rendered = RenderInjaTemplate(cfg.input, cfg.data);
+            if (!rendered) return std::unexpected(rendered.error());
+            const auto filePath = std::filesystem::u8path(*rendered);
 
             if (!std::filesystem::exists(filePath))
             {
@@ -880,7 +989,9 @@ std::expected<bool, std::string> models::InstanceConfig::IsInstalledVersionOutda
             bool isOutdated = false;
             try
             {
-                const auto filePath = RenderInjaTemplate(cfg.input, cfg.data);
+                const auto rendered = RenderInjaTemplate(cfg.input, cfg.data);
+                if (!rendered) return std::unexpected(rendered.error());
+                const auto filePath = std::filesystem::u8path(*rendered);
 
                 if (!std::filesystem::exists(filePath))
                 {
@@ -908,7 +1019,9 @@ std::expected<bool, std::string> models::InstanceConfig::IsInstalledVersionOutda
         {
             spdlog::debug("Running product detection via file checksum");
             const auto cfg = merged.GetFileChecksumConfig();
-            const auto filePath = RenderInjaTemplate(cfg.input, cfg.data);
+            const auto rendered = RenderInjaTemplate(cfg.input, cfg.data);
+            if (!rendered) return std::unexpected(rendered.error());
+            const auto filePath = std::filesystem::u8path(*rendered);
 
             if (!release.detectionChecksum.has_value())
             {
@@ -922,109 +1035,10 @@ std::expected<bool, std::string> models::InstanceConfig::IsInstalledVersionOutda
                 return std::unexpected("File to hash not found");
             }
 
-            std::ifstream file(filePath, std::ios::binary);
-
-            if (!file.is_open())
-            {
-                spdlog::error("Failed to open file {}", filePath);
-                return std::unexpected("Failed to open file");
-            }
-
-            // improve hashing speed
-            constexpr std::size_t chunkSize = 4 * 1024; // 4 KB
-
-            // checksum detection data of release
             const auto& hashCfg = release.detectionChecksum.value();
-
-            switch (hashCfg.checksumAlg)
-            {
-                case ChecksumAlgorithm::MD5:
-                {
-                    spdlog::debug("Hashing with MD5");
-                    MD5 alg;
-
-                    std::vector<char> buffer(chunkSize);
-                    while (!file.eof())
-                    {
-                        file.read(buffer.data(), buffer.size());
-                        std::streamsize bytesRead = file.gcount();
-
-                        alg.add(buffer.data(), bytesRead);
-
-                        if (bytesRead < chunkSize && !file.eof())
-                        {
-                            if (file.fail())
-                            {
-                                spdlog::error("Failed to read file {} to end", filePath);
-                                return std::unexpected("Failed to read file");
-                            }
-                        }
-                    }
-
-                    const bool isOutdated = !util::icompare(alg.getHash(), hashCfg.checksum);
-                    spdlog::debug("isOutdated = {}", isOutdated);
-                    return isOutdated;
-                }
-                case ChecksumAlgorithm::SHA1:
-                {
-                    spdlog::debug("Hashing with SHA1");
-                    SHA1 alg;
-
-                    std::vector<char> buffer(chunkSize);
-                    while (!file.eof())
-                    {
-                        file.read(buffer.data(), buffer.size());
-                        std::streamsize bytesRead = file.gcount();
-
-                        alg.add(buffer.data(), bytesRead);
-
-                        if (bytesRead < chunkSize && !file.eof())
-                        {
-                            if (file.fail())
-                            {
-                                spdlog::error("Failed to read file {} to end", filePath);
-                                return std::unexpected("Failed to read file");
-                            }
-                        }
-                    }
-
-                    const bool isOutdated = !util::icompare(alg.getHash(), hashCfg.checksum);
-                    spdlog::debug("isOutdated = {}", isOutdated);
-                    return isOutdated;
-                }
-                case ChecksumAlgorithm::SHA256:
-                {
-                    spdlog::debug("Hashing with SHA256");
-                    SHA256 alg;
-
-                    std::vector<char> buffer(chunkSize);
-                    while (!file.eof())
-                    {
-                        file.read(buffer.data(), buffer.size());
-                        std::streamsize bytesRead = file.gcount();
-
-                        alg.add(buffer.data(), bytesRead);
-
-                        if (bytesRead < chunkSize && !file.eof())
-                        {
-                            if (file.fail())
-                            {
-                                spdlog::error("Failed to read file {} to end", filePath);
-                                return std::unexpected("Failed to read file");
-                            }
-                        }
-                    }
-
-                    const bool isOutdated = !util::icompare(alg.getHash(), hashCfg.checksum);
-                    spdlog::debug("isOutdated = {}", isOutdated);
-                    return isOutdated;
-                }
-                case ChecksumAlgorithm::Invalid:
-                    spdlog::error("Invalid hashing algorithm specified");
-                    return std::unexpected("Invalid hashing algorithm");
-            }
-
-            break;
+            const auto actual = crypto::HashFile(filePath, hashCfg.checksumAlg);
+            if (!actual) return std::unexpected(actual.error());
+            return !util::icompare(*actual, hashCfg.checksum);
         }
         //
         // Evaluate custom expression
@@ -1051,14 +1065,15 @@ std::expected<bool, std::string> models::InstanceConfig::IsInstalledVersionOutda
             {
                 // expected return value of "true" for outdated and "false" for up2date
                 const auto result = RenderInjaTemplate(cfg.input, data);
+                if (!result) return std::unexpected(result.error());
 
                 // string to boolean conversion — fail explicitly on invalid output
                 bool isOutdated = false;
-                std::istringstream iss(result);
+                std::istringstream iss(*result);
                 if (!(iss >> std::boolalpha >> isOutdated))
                 {
-                    spdlog::error("Custom expression returned non-boolean value: '{}'", result);
-                    return std::unexpected(std::format("Custom expression returned non-boolean value: '{}'", result));
+                    spdlog::error("Custom expression returned non-boolean value: '{}'", *result);
+                    return std::unexpected(std::format("Custom expression returned non-boolean value: '{}'", *result));
                 }
                 spdlog::debug("isOutdated = {}", isOutdated);
 
@@ -1131,7 +1146,7 @@ void models::InstanceConfig::LaunchEmergencySite() const
 
     if (!this->remote.instance.value().emergencyUrl.has_value()) return;
 
-    ShellExecuteA(nullptr, "open", this->remote.instance.value().emergencyUrl.value().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    (void)winapi::OpenExternalUrl(*remote.instance->emergencyUrl);
 }
 
 std::expected<void, std::string> models::InstanceConfig::SignalTemporaryReadiness()
@@ -1141,10 +1156,8 @@ std::expected<void, std::string> models::InstanceConfig::SignalTemporaryReadines
         return std::unexpected("Temporary copy has no readiness event");
     }
 
-    const HANDLE event = std::exchange(temporaryReadyEvent, nullptr);
-    const BOOL signaled = SetEvent(event);
-    CloseHandle(event);
-    if (!signaled)
+    const winapi::UniqueHandle event(std::exchange(temporaryReadyEvent, nullptr));
+    if (!SetEvent(event.get()))
     {
         return std::unexpected(std::format("SetEvent failed: {}", winapi::GetLastErrorStdStr()));
     }
@@ -1160,42 +1173,56 @@ std::expected<bool, std::string> models::InstanceConfig::TryRunTemporaryProcess(
         return false;
     }
 
-    const auto userTempPath = winapi::GetUserTemporaryDirectory();
-    if (!userTempPath)
-    {
-        return std::unexpected("Failed to resolve the user temporary directory");
-    }
+    const auto directory = CreatePrivateUpdaterDirectory();
+    if (!directory)
+        return std::unexpected(directory.error());
 
-    const std::filesystem::path temporaryUpdaterPath =
-        std::filesystem::path(*userTempPath) / std::filesystem::path(std::format("{}.exe", this->appFilename));
-
-    if (CopyFileA(this->appPath.string().c_str(), temporaryUpdaterPath.string().c_str(), FALSE) == FALSE)
+    const auto temporaryUpdaterPath = *directory / (appPath.stem().native() + L".exe");
+    // On a successful handoff the image is in use, so defer removal. On failures
+    // remove it immediately when possible, after the child has been stopped.
+    bool handedOff = false;
+    const auto cleanupDirectory = sg::make_scope_guard([&]() noexcept
     {
-        return std::unexpected(std::format("Failed to copy updater to {}: {}",
-                                           temporaryUpdaterPath.string(),
+        if (handedOff)
+            ScheduleTemporaryRemoval(*directory);
+        else
+            CleanTemporaryDirectory(*directory);
+    });
+
+    // Keep the new directory in place from copy through image launch, and do
+    // not follow a reparse point when opening it.
+    const winapi::UniqueHandle updaterDirectory(CreateFileW(directory->c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    FILE_ATTRIBUTE_TAG_INFO directoryInfo{};
+    if (!updaterDirectory || !GetFileInformationByHandleEx(updaterDirectory.get(), FileAttributeTagInfo,
+                                                           &directoryInfo, sizeof(directoryInfo)))
+        return std::unexpected(std::format("Could not open the temporary updater directory: {}", winapi::GetLastErrorStdStr()));
+    if ((directoryInfo.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
+        FILE_ATTRIBUTE_DIRECTORY)
+        return std::unexpected("The temporary updater directory is no longer a normal directory");
+
+    const auto cleanupFile = sg::make_scope_guard([&]() noexcept
+    {
+        if (handedOff)
+            ScheduleTemporaryRemoval(temporaryUpdaterPath);
+        else
+            CleanTemporaryFile(temporaryUpdaterPath);
+    });
+    if (!CopyFileW(appPath.c_str(), temporaryUpdaterPath.c_str(), TRUE))
+    {
+        return std::unexpected(std::format("Failed to copy the updater: {}",
                                            winapi::GetLastErrorStdStr()));
     }
-
-    // ensure cleanup at least on next reboot
-    MoveFileExA(temporaryUpdaterPath.string().c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
 
     SECURITY_ATTRIBUTES eventSecurity{};
     eventSecurity.nLength = sizeof(eventSecurity);
     eventSecurity.bInheritHandle = TRUE;
-    HANDLE readyEvent = CreateEventW(&eventSecurity, TRUE, FALSE, nullptr);
+    const winapi::UniqueHandle readyEvent(CreateEventW(&eventSecurity, TRUE, FALSE, nullptr));
     if (!readyEvent)
     {
         return std::unexpected(std::format("CreateEventW failed: {}", winapi::GetLastErrorStdStr()));
     }
-    auto readyEventGuard = sg::make_scope_guard([&]() noexcept
-    {
-        if (readyEvent)
-        {
-            CloseHandle(readyEvent);
-            readyEvent = nullptr;
-        }
-    });
-
     SIZE_T attributeSize = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeSize);
     if (attributeSize == 0)
@@ -1230,16 +1257,28 @@ std::expected<bool, std::string> models::InstanceConfig::TryRunTemporaryProcess(
     // The readiness event is the only handle the child needs by default. A caller-supplied
     // --terminate-process-before-update handle must be listed too, or the restricted
     // inheritance list drops it and the child cannot close the product before setup.
-    std::vector<HANDLE> inheritedHandles;
-    inheritedHandles.push_back(readyEvent);
-    if (this->terminateProcessBeforeUpdate.has_value())
+    std::vector<HANDLE> inheritedHandles{readyEvent.get()};
+    const HANDLE terminateHandle = terminateProcessBeforeUpdate.value_or(nullptr);
+    bool restoreInheritFlag = false;
+    const auto restoreHandle = sg::make_scope_guard([&]() noexcept
     {
-        const HANDLE terminateHandle = this->terminateProcessBeforeUpdate.value();
-        if (!SetHandleInformation(terminateHandle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
-        {
-            return std::unexpected(std::format("Failed to mark the {} handle inheritable: {}",
+        if (restoreInheritFlag)
+            SetHandleInformation(terminateHandle, HANDLE_FLAG_INHERIT, 0);
+    });
+    if (terminateHandle)
+    {
+        DWORD flags = 0;
+        if (!GetHandleInformation(terminateHandle, &flags))
+            return std::unexpected(std::format("Could not read the {} handle flags: {}",
                                                NV_CLI_PARAM_TERMINATE_PROCESS_BEFORE_UPDATE,
                                                winapi::GetLastErrorStdStr()));
+        if (!(flags & HANDLE_FLAG_INHERIT))
+        {
+            if (!SetHandleInformation(terminateHandle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+                return std::unexpected(std::format("Failed to mark the {} handle inheritable: {}",
+                                                   NV_CLI_PARAM_TERMINATE_PROCESS_BEFORE_UPDATE,
+                                                   winapi::GetLastErrorStdStr()));
+            restoreInheritFlag = true;
         }
         inheritedHandles.push_back(terminateHandle);
     }
@@ -1255,22 +1294,26 @@ std::expected<bool, std::string> models::InstanceConfig::TryRunTemporaryProcess(
         return std::unexpected(std::format("UpdateProcThreadAttribute failed: {}", winapi::GetLastErrorStdStr()));
     }
 
-    std::string commandLine = std::format("{} {} {} {}",
-                                          winapi::QuoteArg(temporaryUpdaterPath.string()),
-                                          NV_CLI_TEMPORARY,
-                                          NV_CLI_PARAM_TEMPORARY_READY_EVENT,
-                                          reinterpret_cast<uintptr_t>(readyEvent));
-    for (int i = 1; i < __argc; ++i)
+    std::wstring commandLine = std::format(L"{} {} {} {}",
+                                           QuoteWideArgument(temporaryUpdaterPath.native()),
+                                           ConvertAnsiToWide(NV_CLI_TEMPORARY),
+                                           ConvertAnsiToWide(NV_CLI_PARAM_TEMPORARY_READY_EVENT),
+                                           reinterpret_cast<uintptr_t>(readyEvent.get()));
+    int argumentCount = 0;
+    const auto arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
+    if (!arguments)
+        return std::unexpected(std::format("Could not read updater arguments: {}", winapi::GetLastErrorStdStr()));
+    const auto freeArguments = sg::make_scope_guard([arguments]() noexcept { LocalFree(arguments); });
+    for (int i = 1; i < argumentCount; ++i)
     {
-        commandLine += ' ';
-        commandLine += winapi::QuoteArg(__argv[i]);
+        commandLine += L' ';
+        commandLine += QuoteWideArgument(arguments[i]);
     }
 
-    STARTUPINFOEXA startup{};
+    STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
     startup.lpAttributeList = attributeList;
     PROCESS_INFORMATION process{};
-    auto commandLineBuffer = winapi::MakeWritableCommandLine(commandLine);
 
     // Switch the parent log to append mode before the child opens the same file.
     // Otherwise the parent's existing write offset overwrites the child's prefix.
@@ -1292,8 +1335,8 @@ std::expected<bool, std::string> models::InstanceConfig::TryRunTemporaryProcess(
         logger->sinks() = std::move(sinks);
     }
 
-    if (!CreateProcessA(temporaryUpdaterPath.string().c_str(),
-                        commandLineBuffer.data(),
+    if (!CreateProcessW(temporaryUpdaterPath.c_str(),
+                        commandLine.data(),
                         nullptr,
                         nullptr,
                         TRUE,
@@ -1303,28 +1346,23 @@ std::expected<bool, std::string> models::InstanceConfig::TryRunTemporaryProcess(
                         &startup.StartupInfo,
                         &process))
     {
-        return std::unexpected(std::format("Failed to launch {}: {}",
-                                           temporaryUpdaterPath.string(),
+        return std::unexpected(std::format("Failed to launch the temporary updater: {}",
                                            winapi::GetLastErrorStdStr()));
     }
 
-    auto processGuard = sg::make_scope_guard([&]() noexcept
+    const winapi::UniqueHandle child(process.hProcess);
+    const winapi::UniqueHandle thread(process.hThread);
+    if (restoreInheritFlag && SetHandleInformation(terminateHandle, HANDLE_FLAG_INHERIT, 0))
     {
-        if (process.hThread)
-        {
-            CloseHandle(process.hThread);
-        }
-        if (process.hProcess)
-        {
-            CloseHandle(process.hProcess);
-        }
-    });
+        restoreInheritFlag = false;
+    }
 
     spdlog::info("Waiting up to {} ms for temporary copy readiness", kTemporaryReadyWaitMs);
-    HANDLE waits[] = {readyEvent, process.hProcess};
+    HANDLE waits[] = {readyEvent.get(), child.get()};
     const DWORD wait = WaitForMultipleObjects(static_cast<DWORD>(std::size(waits)), waits, FALSE, kTemporaryReadyWaitMs);
     if (wait == WAIT_OBJECT_0)
     {
+        handedOff = true;
         spdlog::info("Temporary copy reported ready");
         return true;
     }
@@ -1332,17 +1370,19 @@ std::expected<bool, std::string> models::InstanceConfig::TryRunTemporaryProcess(
     if (wait == WAIT_OBJECT_0 + 1)
     {
         DWORD childExit = 0;
-        GetExitCodeProcess(process.hProcess, &childExit);
+        if (!GetExitCodeProcess(child.get(), &childExit))
+            return std::unexpected(std::format("Could not read the temporary updater exit code: {}",
+                                               winapi::GetLastErrorStdStr()));
         return std::unexpected(std::format("Temporary copy exited before signaling readiness (exit code {})", childExit));
     }
 
-    if (wait == WAIT_TIMEOUT)
+    const auto message = wait == WAIT_TIMEOUT
+        ? std::string("Temporary copy did not become ready before the deadline")
+        : std::format("Waiting for temporary copy failed: {}", winapi::GetLastErrorStdStr());
+    spdlog::error("{}; terminating it", message);
+    if (TerminateProcess(child.get(), NV_E_TEMPORARY_HANDOFF))
     {
-        spdlog::error("Temporary copy did not signal readiness within {} ms; terminating it", kTemporaryReadyWaitMs);
-        TerminateProcess(process.hProcess, NV_E_TEMPORARY_HANDOFF);
-        WaitForSingleObject(process.hProcess, 5000);
-        return std::unexpected("Temporary copy did not become ready before the deadline");
+        WaitForSingleObject(child.get(), 5000);
     }
-
-    return std::unexpected(std::format("Waiting for temporary copy failed: {}", winapi::GetLastErrorStdStr()));
+    return std::unexpected(message);
 }

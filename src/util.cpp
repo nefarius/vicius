@@ -1,7 +1,6 @@
 #include "pch.h"
 #include "Util.h"
-#include <Softpub.h>
-#include <wintrust.h>
+#include "Http.h"
 #include <Shlobj.h>
 #include <Msi.h>
 #pragma comment(lib, "msi.lib")
@@ -375,170 +374,23 @@ namespace winapi
         return std::ranges::find(codes, errorCode) != codes.end();
     }
 
-    BOOL VerifyEmbeddedSignature(LPCWSTR pwszSourceFile)
+    std::expected<void, std::string> OpenExternalUrl(std::string_view url)
     {
-        LONG lStatus;
-        DWORD dwLastError;
-
-        // Initialize the WINTRUST_FILE_INFO structure.
-
-        WINTRUST_FILE_INFO FileData;
-        memset(&FileData, 0, sizeof(FileData));
-        FileData.cbStruct = sizeof(WINTRUST_FILE_INFO);
-        FileData.pcwszFilePath = pwszSourceFile;
-        FileData.hFile = nullptr;
-        FileData.pgKnownSubject = nullptr;
-
-        /*
-        WVTPolicyGUID specifies the policy to apply on the file
-        WINTRUST_ACTION_GENERIC_VERIFY_V2 policy checks:
-        
-        1) The certificate used to sign the file chains up to a root 
-        certificate located in the trusted root certificate store. This 
-        implies that the identity of the publisher has been verified by 
-        a certification authority.
-        
-        2) In cases where user interface is displayed (which this example
-        does not do), WinVerifyTrust will check for whether the  
-        end entity certificate is stored in the trusted publisher store,  
-        implying that the user trusts content from this publisher.
-        
-        3) The end entity certificate has sufficient permission to sign 
-        code, as indicated by the presence of a code signing EKU or no 
-        EKU.
-        */
-
-        GUID WVTPolicyGUID = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        WINTRUST_DATA WinTrustData;
-
-        // Initialize the WinVerifyTrust input data structure.
-
-        // Default all fields to 0.
-        memset(&WinTrustData, 0, sizeof(WinTrustData));
-
-        WinTrustData.cbStruct = sizeof(WinTrustData);
-
-        // Use default code signing EKU.
-        WinTrustData.pPolicyCallbackData = nullptr;
-
-        // No data to pass to SIP.
-        WinTrustData.pSIPClientData = nullptr;
-
-        // Disable WVT UI.
-        WinTrustData.dwUIChoice = WTD_UI_NONE;
-
-        // No revocation checking.
-        WinTrustData.fdwRevocationChecks = WTD_REVOKE_NONE;
-
-        // Verify an embedded signature on a file.
-        WinTrustData.dwUnionChoice = WTD_CHOICE_FILE;
-
-        // Verify action.
-        WinTrustData.dwStateAction = WTD_STATEACTION_VERIFY;
-
-        // Verification sets this value.
-        WinTrustData.hWVTStateData = nullptr;
-
-        // Not used.
-        WinTrustData.pwszURLReference = nullptr;
-
-        // This is not applicable if there is no UI because it changes
-        // the UI to accommodate running applications instead of
-        // installing applications.
-        WinTrustData.dwUIContext = 0;
-
-        // Set pFile.
-        WinTrustData.pFile = &FileData;
-
-        // WinVerifyTrust verifies signatures as specified by the GUID
-        // and Wintrust_Data.
-        lStatus = WinVerifyTrust(nullptr, &WVTPolicyGUID, &WinTrustData);
-
-        switch (lStatus)
+        if (!web::IsAllowedBrowserUrl(url))
         {
-            case ERROR_SUCCESS:
-                /*
-            Signed file:
-                - Hash that represents the subject is trusted.
-
-                - Trusted publisher without any verification errors.
-
-                - UI was disabled in dwUIChoice. No publisher or 
-                    time stamp chain errors.
-
-                - UI was enabled in dwUIChoice and the user clicked 
-                    "Yes" when asked to install and run the signed 
-                    subject.
-            */
-                wprintf_s(L"The file \"%s\" is signed and the signature "
-                          L"was verified.\n",
-                          pwszSourceFile);
-                break;
-
-            case TRUST_E_NOSIGNATURE:
-                // The file was not signed or had a signature
-                // that was not valid.
-
-                // Get the reason for no signature.
-                dwLastError = GetLastError();
-                if (TRUST_E_NOSIGNATURE == dwLastError || TRUST_E_SUBJECT_FORM_UNKNOWN == dwLastError ||
-                    TRUST_E_PROVIDER_UNKNOWN == dwLastError)
-                {
-                    // The file was not signed.
-                    wprintf_s(L"The file \"%s\" is not signed.\n", pwszSourceFile);
-                }
-                else
-                {
-                    // The signature was not valid or there was an error
-                    // opening the file.
-                    wprintf_s(L"An unknown error occurred trying to "
-                              L"verify the signature of the \"%s\" file.\n",
-                              pwszSourceFile);
-                }
-
-                break;
-
-            case TRUST_E_EXPLICIT_DISTRUST:
-                // The hash that represents the subject or the publisher
-                // is not allowed by the admin or user.
-                wprintf_s(L"The signature is present, but specifically "
-                          L"disallowed.\n");
-                break;
-
-            case TRUST_E_SUBJECT_NOT_TRUSTED:
-                // The user clicked "No" when asked to install and run.
-                wprintf_s(L"The signature is present, but not "
-                          L"trusted.\n");
-                break;
-
-            case CRYPT_E_SECURITY_SETTINGS:
-                /*
-            The hash that represents the subject or the publisher 
-            was not explicitly trusted by the admin and the 
-            admin policy has disabled user trust. No signature, 
-            publisher or time stamp errors.
-            */
-                wprintf_s(L"CRYPT_E_SECURITY_SETTINGS - The hash "
-                          L"representing the subject or the publisher wasn't "
-                          L"explicitly trusted by the admin and admin policy "
-                          L"has disabled user trust. No signature, publisher "
-                          L"or timestamp errors.\n");
-                break;
-
-            default:
-                // The UI was disabled in dwUIChoice or the admin policy
-                // has disabled user trust. lStatus contains the
-                // publisher or time stamp chain error.
-                wprintf_s(L"Error is: 0x%x.\n", lStatus);
-                break;
+            spdlog::warn("Refusing to open a non-web or malformed URL");
+            return std::unexpected("Invalid external URL");
         }
-
-        // Any hWVTStateData must be released by a call with close.
-        WinTrustData.dwStateAction = WTD_STATEACTION_CLOSE;
-
-        lStatus = WinVerifyTrust(nullptr, &WVTPolicyGUID, &WinTrustData);
-
-        return true;
+        const auto wideUrl = ConvertUtf8ToWide(url);
+        if (wideUrl.empty()) return std::unexpected("External URL is not valid UTF-8");
+        const auto result = reinterpret_cast<INT_PTR>(
+            ShellExecuteW(nullptr, L"open", wideUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+        if (result <= 32)
+        {
+            spdlog::warn("Could not open external URL (shell status {})", result);
+            return std::unexpected(std::format("Could not open external URL (shell status {})", result));
+        }
+        return {};
     }
 
     std::expected<std::string, std::string> GetUserTemporaryDirectory()
@@ -625,39 +477,6 @@ namespace winapi
         util::stripNulls(tempPath);
         spdlog::debug("tempPath = {}", tempPath);
         return tempPath;
-    }
-
-    // stolen from: https://building.enlyze.com/posts/writing-win32-apps-like-its-2020-part-3/
-    using PGetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR hmonitor, int dpiType, UINT* dpiX, UINT* dpiY);
-
-    WORD GetWindowDPI(HWND hWnd)
-    {
-        // Try to get the DPI setting for the monitor where the given window is located.
-        // This API is Windows 8.1+.
-        const HMODULE hShcore = LoadLibraryW(L"shcore");
-        if (hShcore)
-        {
-            const auto pGetDpiForMonitor = reinterpret_cast<PGetDpiForMonitor>(GetProcAddress(hShcore, "GetDpiForMonitor"));
-            if (pGetDpiForMonitor)
-            {
-                const HMONITOR hMonitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
-                UINT uiDpiX;
-                UINT uiDpiY;
-                const HRESULT hr = pGetDpiForMonitor(hMonitor, 0, &uiDpiX, &uiDpiY);
-                if (SUCCEEDED(hr))
-                {
-                    return static_cast<WORD>(uiDpiX);
-                }
-            }
-        }
-
-        // We couldn't get the window's DPI above, so get the DPI of the primary monitor
-        // using an API that is available in all Windows versions.
-        const HDC hScreenDC = GetDC(nullptr);
-        const int iDpiX = GetDeviceCaps(hScreenDC, LOGPIXELSX);
-        ReleaseDC(nullptr, hScreenDC);
-
-        return static_cast<WORD>(iDpiX);
     }
 
     DWORD GetMonitorRefreshRate(HWND hWnd, DWORD defaultRate)
@@ -879,8 +698,8 @@ namespace winapi
             std::memcpy(&e, ico.data() + kIconDirSize + static_cast<size_t>(i) * kEntrySize, kEntrySize);
 
             // Validate this entry's data range fits inside the buffer.
-            const size_t entryEnd = static_cast<size_t>(e.dwImageOffset) + e.dwBytesInRes;
-            if (e.dwBytesInRes == 0 || entryEnd > ico.size())
+            if (e.dwBytesInRes == 0 || e.dwImageOffset > ico.size() ||
+                e.dwBytesInRes > ico.size() - e.dwImageOffset)
                 continue;
 
             const int w = e.bWidth  == 0 ? 256 : e.bWidth;

@@ -1,253 +1,205 @@
 #include "pch.h"
 #include "Common.h"
 #include "Http.h"
-#include "Util.h"
 #include "InstanceConfig.hpp"
+#include "Raii.h"
+#include "Util.h"
 
-using winapi::QuoteArg;
+#include <limits>
 
+namespace
+{
+    using winapi::UniqueHandle;
+    using winapi::QuoteArg;
+
+    std::filesystem::path UpdaterStream(const std::filesystem::path& executable)
+    {
+        auto stream = executable;
+        stream += NV_ADS_UPDATER_NAME;
+        return stream;
+    }
+
+    std::expected<std::wstring, std::string> ToWideArgument(std::string_view value)
+    {
+        if (value.empty() || value.find('\0') != std::string_view::npos ||
+            value.size() > static_cast<size_t>((std::numeric_limits<int>::max)()))
+            return std::unexpected("Empty, oversized, or invalid self-updater argument");
+        const auto size = static_cast<int>(value.size());
+        const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), size, nullptr, 0);
+        if (length == 0) return std::unexpected("Self-updater argument is not valid UTF-8");
+        std::wstring result(length, L'\0');
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), size, result.data(), length))
+            return std::unexpected(winapi::GetLastErrorStdStr());
+        return result;
+    }
+
+    std::expected<std::wstring, std::string> SystemRundll32()
+    {
+        auto systemDirectory = GetSystemDirectoryW;
+#if defined(_M_IX86)
+        // ShellExecuteEx(runas) must launch the 32-bit host even if UAC bypasses
+        // ordinary filesystem redirection of System32 on a 64-bit OS.
+        BOOL wow64 = FALSE;
+        if (!IsWow64Process(GetCurrentProcess(), &wow64))
+            return std::unexpected(winapi::GetLastErrorStdStr());
+        if (wow64)
+            systemDirectory = GetSystemWow64DirectoryW;
+#endif
+        const UINT capacity = systemDirectory(nullptr, 0);
+        if (capacity == 0) return std::unexpected(winapi::GetLastErrorStdStr());
+        std::wstring dir(capacity, L'\0');
+        const UINT length = systemDirectory(dir.data(), capacity);
+        if (length == 0) return std::unexpected(winapi::GetLastErrorStdStr());
+        if (length >= capacity) return std::unexpected("System directory path grew while resolving rundll32.exe");
+        dir.resize(length);
+        return (std::filesystem::path(dir) / L"rundll32.exe").native();
+    }
+}
 
 std::expected<void, std::string> models::InstanceConfig::ExtractSelfUpdater() const
 {
-    const HRSRC updater_res = FindResource(appInstance, MAKEINTRESOURCE(IDR_DLL_SELF_UPDATER), RT_RCDATA);
-    if (!updater_res)
-    {
+    const HRSRC resource = FindResource(appInstance, MAKEINTRESOURCE(IDR_DLL_SELF_UPDATER), RT_RCDATA);
+    if (!resource) return std::unexpected(winapi::GetLastErrorStdStr());
+    const HGLOBAL loaded = LoadResource(appInstance, resource);
+    if (!loaded) return std::unexpected(winapi::GetLastErrorStdStr());
+
+    const DWORD size = SizeofResource(appInstance, resource);
+    if (size == 0) return std::unexpected("Self-updater resource is empty");
+    const void* data = LockResource(loaded);
+    if (!data) return std::unexpected("Failed to lock self-updater resource");
+
+    const auto ads = UpdaterStream(appPath);
+    const UniqueHandle stream(CreateFileW(ads.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                          FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!stream) return std::unexpected(winapi::GetLastErrorStdStr());
+    DWORD written = 0;
+    if (!WriteFile(stream.get(), data, size, &written, nullptr))
         return std::unexpected(winapi::GetLastErrorStdStr());
-    }
-
-    const HGLOBAL updater_global = LoadResource(appInstance, updater_res);
-    if (!updater_global)
-    {
-        return std::unexpected(winapi::GetLastErrorStdStr());
-    }
-
-    const int updater_size = static_cast<int>(SizeofResource(appInstance, updater_res));
-    if (updater_size <= 0)
-    {
-        return std::unexpected("Self-updater resource is empty");
-    }
-
-    const LPVOID updater_data = LockResource(updater_global);
-    if (!updater_data)
-    {
-        return std::unexpected("Failed to lock self-updater resource");
-    }
-
-    std::stringstream ss;
-    ss << appPath.string() << NV_ADS_UPDATER_NAME;
-    const auto ads = ss.str();
-
-    const HANDLE self = CreateFileA(ads.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-
-    if (self == INVALID_HANDLE_VALUE)
-    {
-        return std::unexpected(winapi::GetLastErrorStdStr());
-    }
-
-    DWORD bytesWritten = 0;
-
-    // write DLL resource to our self as ADS
-    if (const auto ret = WriteFile(self, updater_data, updater_size, &bytesWritten, nullptr);
-        !ret || bytesWritten < static_cast<DWORD>(updater_size))
-    {
-        const DWORD error = GetLastError();
-        CloseHandle(self);
-        SetLastError(error);
-        return std::unexpected(winapi::GetLastErrorStdStr());
-    }
-
-    CloseHandle(self);
-
+    if (written != size) return std::unexpected("Could not write the complete self-updater DLL resource");
+    if (!FlushFileBuffers(stream.get())) return std::unexpected(winapi::GetLastErrorStdStr());
     return {};
 }
 
 bool models::InstanceConfig::HasWritePermissions() const
 {
-    // Explicit, non-destructive probe: try to create-and-immediately-delete a uniquely
-    // named empty file in our own directory. This directly tests what actually matters
-    // (can we write new files there, e.g. the self-updater ADS and, post-swap, the main
-    // binary) instead of inferring it from a sharing violation on the running exe itself,
-    // which only proves the exe is locked, not that the directory is writable, and would
-    // report false for a perfectly writable, currently-unlocked location.
-    const std::string dir = appPath.parent_path().string();
-
-    char probePath[MAX_PATH]{};
-    if (GetTempFileNameA(dir.c_str(), "NVW", 0, probePath) == 0)
+    // Test the directory, rather than trying to write to the running executable.
+    const auto dir = appPath.parent_path();
+    wchar_t probePath[MAX_PATH]{};
+    if (GetTempFileNameW(dir.c_str(), L"NVW", 0, probePath) == 0)
     {
-        spdlog::debug("HasWritePermissions: GetTempFileNameA in '{}' failed, error {:#x}", dir, GetLastError());
+        spdlog::debug("HasWritePermissions: GetTempFileNameW failed (Win32 error {})", GetLastError());
         return false;
     }
-
-    // GetTempFileNameA(..., uUnique=0, ...) already created the (empty) file as a side
-    // effect of generating a unique name; remove it immediately so the probe leaves no trace.
-    // Treat a failed delete as non-writable: create-without-delete would leave debris and
-    // is not a reliable signal that we can replace files here (e.g. delete-denied ACLs).
-    if (DeleteFileA(probePath) == FALSE)
+    if (!DeleteFileW(probePath))
     {
-        spdlog::debug("HasWritePermissions: DeleteFileA('{}') failed, error {:#x}", probePath, GetLastError());
+        spdlog::debug("HasWritePermissions: DeleteFileW failed (Win32 error {})", GetLastError());
         return false;
     }
-
     return true;
 }
 
 std::expected<void, std::string> models::InstanceConfig::RunSelfUpdater() const
 {
-    const auto workDir = appPath.parent_path();
-    std::stringstream dllPath;
-    dllPath << appPath.string() << NV_ADS_UPDATER_NAME;
-    const auto ads = dllPath.str();
-    spdlog::debug("ads = {}", ads);
+    if (!remote.instance || !remote.instance->latestUrl || remote.instance->latestUrl->empty())
+        return std::unexpected("No self-updater URL was provided");
+    const auto& inst = *remote.instance;
+    const auto& latestUrl = *inst.latestUrl;
 
-    // Resolve rundll32.exe to its fully-qualified %SystemRoot%\System32 path and pass it
-    // as an explicit application name (lpApplicationName / SHELLEXECUTEINFO::lpFile) rather
-    // than letting CreateProcess/ShellExecuteEx resolve a bare "rundll32" through the
-    // default DLL/EXE search order (which can include the current directory).
-    const auto rundll32Path = winapi::GetSystemExecutablePath("rundll32.exe");
-    if (!rundll32Path)
+    // Use the same argument construction for regular and elevated launches. The
+    // manifest values are UTF-8 and are never treated as rundll32 switch names.
+    std::string arguments = std::format(" --silent --log-level {} --pid {} --url {}",
+                                        magic_enum::enum_name(spdlog::get_level()), GetCurrentProcessId(), QuoteArg(latestUrl));
+    if (inst.latestChecksum)
     {
-        return std::unexpected(std::format("Failed to resolve rundll32.exe: {}", rundll32Path.error()));
-    }
-    const auto& runDll = *rundll32Path;
-
-    const auto& inst = remote.instance.value();
-    const std::string latestUrl = inst.latestUrl.value();
-
-    // Build optional integrity args to pass to the self-updater DLL.
-    // The self-updater verifies them before swapping the binary into place.
-    std::string checksumArgs;
-    if (inst.latestChecksum.has_value())
-    {
-        const auto& cs = inst.latestChecksum.value();
-        checksumArgs = std::format(" --checksum \"{}\" --checksum-alg \"{}\"",
-                                   cs.checksum,
-                                   magic_enum::enum_name(cs.checksumAlg));
-        spdlog::info("Passing checksum to self-updater: alg={} value={}",
-                     magic_enum::enum_name(cs.checksumAlg), cs.checksum);
-    }
-    else
-    {
-        spdlog::warn("No checksum available for self-updater binary; verification will be Authenticode-only");
-    }
-
-    // Build mirror URL args (passed as repeated --mirror-url).
-    std::string mirrorArgs;
-    if (inst.latestMirrorUrls.has_value())
-    {
-        for (const auto& m : inst.latestMirrorUrls.value())
-            mirrorArgs += " --mirror-url " + QuoteArg(m);
-    }
-
-    // Build network args (proxy, DoH) from the sidecar NetworkConfig.
-    std::string networkArgs;
-    {
-        const web::HttpGetOptions netOpts = BuildBaseHttpOptions(latestUrl);
-        if (netOpts.proxy.has_value())
+        const auto& checksum = *inst.latestChecksum;
+        size_t hexLength = 0;
+        switch (checksum.checksumAlg)
         {
-            if (!netOpts.proxy->empty())
-                networkArgs += " --proxy " + QuoteArg(*netOpts.proxy);
-            else
-                networkArgs += " --no-proxy"; // ProxyMode::None — force direct in the DLL
+        case ChecksumAlgorithm::MD5:    hexLength = 32; break;
+        case ChecksumAlgorithm::SHA1:   hexLength = 40; break;
+        case ChecksumAlgorithm::SHA256: hexLength = 64; break;
+        default: return std::unexpected("Unsupported self-update checksum algorithm");
         }
-        if (!netOpts.dohUrl.empty())
-            networkArgs += " --doh-url " + QuoteArg(netOpts.dohUrl);
+        if (checksum.checksum.size() != hexLength ||
+            !std::ranges::all_of(checksum.checksum, [](char c)
+            {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            }))
+            return std::unexpected("Invalid self-update checksum format");
+        arguments += " --checksum " + QuoteArg(checksum.checksum)
+                     + " --checksum-alg " + QuoteArg(std::string(magic_enum::enum_name(checksum.checksumAlg)));
+    }
+    if (inst.latestMirrorUrls)
+    {
+        for (const auto& mirror : *inst.latestMirrorUrls)
+        {
+            if (!mirror.empty()) arguments += " --mirror-url " + QuoteArg(mirror);
+        }
     }
 
-    // if we can write to our directory, spawn under current user
+    const auto net = BuildBaseHttpOptions(latestUrl);
+    if (net.proxy)
+        arguments += net.proxy->empty() ? " --no-proxy" : " --proxy " + QuoteArg(*net.proxy);
+    if (!net.dohUrl.empty())
+        arguments += " --doh-url " + QuoteArg(net.dohUrl);
+#if defined(NV_SELF_UPDATER_ALLOW_LOOPBACK_HTTP)
+    // Both the client and the embedded DLL must be built with the E2E opt-in.
+    // The DLL still enforces direct loopback-only HTTP and verifies Authenticode.
+    const auto needsLoopback = [](const std::string& url)
+    {
+        return web::IsAllowedDownloadUrl(url, true) && !web::IsAllowedDownloadUrl(url);
+    };
+    if (needsLoopback(latestUrl) ||
+        (inst.latestMirrorUrls && std::ranges::any_of(*inst.latestMirrorUrls, needsLoopback)))
+        arguments += " --allow-loopback-http";
+#endif
+
+    const auto wideArgs = ToWideArgument(arguments);
+    if (!wideArgs) return std::unexpected(wideArgs.error());
+    const auto runDll = SystemRundll32();
+    if (!runDll) return std::unexpected("Failed to resolve rundll32.exe: " + runDll.error());
+    const auto ads = UpdaterStream(appPath);
+    // Confirm the stream exists and is not empty. Keep the read handle open
+    // through process creation to prevent a concurrent stream write.
+    const UniqueHandle stream(CreateFileW(ads.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!stream) return std::unexpected("Self-updater DLL stream is unavailable: " + winapi::GetLastErrorStdStr());
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(stream.get(), &size))
+        return std::unexpected("Could not read the self-updater DLL stream size: " + winapi::GetLastErrorStdStr());
+    if (size.QuadPart == 0) return std::unexpected("Self-updater DLL stream is empty");
+
+    // Quotes cannot occur in a filename. Preserve rundll32's DLL,EntryPoint syntax.
+    const std::wstring parameters = L"\"" + ads.native() + L"\",PerformUpdate --path \""
+        + appPath.native() + L"\"" + *wideArgs;
+    const auto workDir = appPath.parent_path();
     if (HasWritePermissions())
     {
-        spdlog::debug("Running with regular privileges");
-
-        STARTUPINFOA si = {sizeof(STARTUPINFOA)};
-        PROCESS_INFORMATION pi{};
-
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-
-        std::stringstream argsStream;
-        argsStream << QuoteArg(runDll) << " \"" << ads << "\",PerformUpdate"
-                   << " --silent"
-                   << " --log-level " << magic_enum::enum_name(spdlog::get_level())
-                   << " --pid " << GetCurrentProcessId()
-                   << " --path " << QuoteArg(appPath.string())
-                   << " --url "  << QuoteArg(latestUrl)
-                   << checksumArgs
-                   << mirrorArgs
-                   << networkArgs;
-        const auto args = argsStream.str();
-        spdlog::debug("args = {}", args);
-
-        // lpApplicationName pins the executable to the resolved system path so it can
-        // never be resolved ambiguously via PATH/CWD search order; the command line's
-        // argv[0] is kept consistent with it for well-behaved child argument parsing.
-        // CreateProcessA may write into lpCommandLine while parsing/expanding arguments,
-        // so it must be a writable buffer, never a std::string's internal storage.
-        auto cmdLine = winapi::MakeWritableCommandLine(args);
-
-        if (!CreateProcessA(runDll.c_str(),
-                            cmdLine.data(),
-                            nullptr,
-                            nullptr,
-                            TRUE,
-                            CREATE_NO_WINDOW,
-                            nullptr,
-                            workDir.string().c_str(),
-                            &si,
-                            &pi))
-        {
-            const DWORD launchError = GetLastError();
-            const auto launchErrorMsg = winapi::GetLastErrorStdStr(launchError);
-            spdlog::error("Failed to run updater process, error: {:#x} ({})", launchError, launchErrorMsg);
-            return std::unexpected(std::format("Failed to launch self-updater process: {}", launchErrorMsg));
-        }
-
-        spdlog::debug("Process launched");
-
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION process{};
+        std::wstring command = L"\"" + *runDll + L"\" " + parameters;
+        if (!CreateProcessW(runDll->c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                            nullptr, workDir.c_str(), &startup, &process))
+            return std::unexpected("Failed to launch self-updater process: " + winapi::GetLastErrorStdStr());
+        const UniqueHandle child(process.hProcess), thread(process.hThread);
     }
-    // request elevation
     else
     {
-        spdlog::debug("Requesting running with elevated privileges");
-
         TryDisplayUACDialog();
-
-        std::stringstream argsStream;
-        argsStream << "\"" << ads << "\",PerformUpdate"
-                   << " --silent"
-                   << " --log-level " << magic_enum::enum_name(spdlog::get_level())
-                   << " --pid " << GetCurrentProcessId()
-                   << " --path " << QuoteArg(appPath.string())
-                   << " --url "  << QuoteArg(latestUrl)
-                   << checksumArgs
-                   << mirrorArgs
-                   << networkArgs;
-        const auto args = argsStream.str();
-        spdlog::debug("args = {}", args);
-
-        SHELLEXECUTEINFOA shExInfo = {0};
-        shExInfo.cbSize = sizeof(shExInfo);
-        shExInfo.fMask = SEE_MASK_NOCLOSEPROCESS;
-        shExInfo.hwnd = nullptr;
-        shExInfo.lpVerb = "runas";
-        shExInfo.lpFile = runDll.c_str();
-        shExInfo.lpParameters = args.c_str();
-        shExInfo.lpDirectory = workDir.string().c_str();
-        shExInfo.nShow = SW_HIDE;
-        shExInfo.hInstApp = nullptr;
-
-        if (!ShellExecuteExA(&shExInfo))
-        {
-            const DWORD launchError = GetLastError();
-            const auto launchErrorMsg = winapi::GetLastErrorStdStr(launchError);
-            spdlog::error("Failed to run elevated updater process, error: {:#x} ({})", launchError, launchErrorMsg);
-            return std::unexpected(std::format("Failed to launch elevated self-updater process: {}", launchErrorMsg));
-        }
-
-        spdlog::debug("Process launched");
-
-        CloseHandle(shExInfo.hProcess);
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = L"runas";
+        info.lpFile = runDll->c_str();
+        info.lpParameters = parameters.c_str();
+        info.lpDirectory = workDir.c_str();
+        info.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&info))
+            return std::unexpected("Failed to launch elevated self-updater process: " + winapi::GetLastErrorStdStr());
+        const UniqueHandle child(info.hProcess);
     }
 
     return {};

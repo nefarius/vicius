@@ -1,249 +1,649 @@
-// dll.cpp : Defines the exported functions for the DLL.
-//
-
 #include "framework.h"
 #include "dll.h"
+#include "../src/Raii.h"
+
+#include <bcrypt.h>
+#include <wincrypt.h>
 #include <wintrust.h>
 #include <softpub.h>
-#include <bcrypt.h>
 
-#pragma comment(lib, "wintrust.lib")
+#include <array>
+#include <charconv>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string_view>
+
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "wintrust.lib")
 
-static std::string ConvertWideToANSI(const std::wstring& wstr)
+#if defined(_M_IX86)
+// rundll32 looks up the undecorated entry point; x86 __stdcall decorates the export.
+#pragma comment(linker, "/EXPORT:PerformUpdate=_PerformUpdate@16")
+#endif
+
+namespace
 {
-    int count = WideCharToMultiByte(CP_ACP, 0, wstr.c_str(), static_cast<int>(wstr.length()), nullptr, 0, nullptr,
-                                    nullptr);
-    std::string str(count, 0);
-    WideCharToMultiByte(CP_ACP, 0, wstr.c_str(), -1, &str[0], count, nullptr, nullptr);
-    return str;
-}
+    using winapi::UniqueHandle;
 
-// ============================================================================
-// Checksum helpers (BCrypt-based, no external hash library dependency)
-// ============================================================================
-
-static std::expected<std::string, std::string> ComputeFileSHA256(const std::filesystem::path& filePath)
-{
-    BCRYPT_ALG_HANDLE hAlg = nullptr;
-    BCRYPT_HASH_HANDLE hHash = nullptr;
-    std::vector<BYTE> hashObj, hashBuf;
-
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0)
-        return std::unexpected("BCryptOpenAlgorithmProvider failed");
-
-    auto cleanAlg = [&]{ if (hAlg) { BCryptCloseAlgorithmProvider(hAlg, 0); hAlg = nullptr; } };
-
-    DWORD objLen = 0, hashLen = 0, result = 0;
-    if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objLen, sizeof(DWORD), &result, 0) != 0)
-    { cleanAlg(); return std::unexpected("BCryptGetProperty(OBJECT_LENGTH) failed"); }
-    if (BCryptGetProperty(hAlg, BCRYPT_HASH_LENGTH, (PUCHAR)&hashLen, sizeof(DWORD), &result, 0) != 0)
-    { cleanAlg(); return std::unexpected("BCryptGetProperty(HASH_LENGTH) failed"); }
-
-    hashObj.resize(objLen);
-    hashBuf.resize(hashLen);
-
-    if (BCryptCreateHash(hAlg, &hHash, hashObj.data(), objLen, nullptr, 0, 0) != 0)
-    { cleanAlg(); return std::unexpected("BCryptCreateHash failed"); }
-
-    auto cleanHash = [&]{ if (hHash) { BCryptDestroyHash(hHash); hHash = nullptr; } };
-
-    std::ifstream file(filePath, std::ios::binary);
-    if (!file.is_open()) { cleanHash(); cleanAlg(); return std::unexpected(std::format("Failed to open '{}' for hashing", filePath.string())); }
-
-    constexpr std::size_t chunkSize = 65536;
-    std::vector<BYTE> buf(chunkSize);
-    for (;;)
+    template <auto Close>
+    struct Deleter
     {
-        file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(chunkSize));
-        const std::streamsize n = file.gcount();
-        if (n > 0 && BCryptHashData(hHash, buf.data(), static_cast<ULONG>(n), 0) != 0)
-        { cleanHash(); cleanAlg(); return std::unexpected("BCryptHashData failed"); }
-        if (!file)
-        {
-            if (!file.eof()) { cleanHash(); cleanAlg(); return std::unexpected("I/O error reading file for hashing"); }
-            break;
-        }
+        template <typename T>
+        void operator()(T* resource) const noexcept { Close(resource); }
+    };
+
+    using UniqueCurl = std::unique_ptr<CURL, Deleter<curl_easy_cleanup>>;
+    using UniqueCurlUrl = std::unique_ptr<CURLU, Deleter<curl_url_cleanup>>;
+    using UniqueCurlString = std::unique_ptr<char, Deleter<curl_free>>;
+    using UniqueArgv = std::unique_ptr<LPWSTR, Deleter<LocalFree>>;
+    using UniqueAlgorithm = std::unique_ptr<void, decltype([](void* h) { BCryptCloseAlgorithmProvider(h, 0); })>;
+    using UniqueHash = std::unique_ptr<void, Deleter<BCryptDestroyHash>>;
+
+    struct SignerIdentity
+    {
+        std::wstring subject;
+        std::wstring issuer;
+        bool issuerIsOrganization;
+    };
+
+    std::expected<std::wstring, std::string> CertificateName(PCCERT_CONTEXT certificate, DWORD type,
+                                                             DWORD flags, void* typeParameter = nullptr)
+    {
+        const DWORD length = CertGetNameStringW(certificate, type, flags, typeParameter, nullptr, 0);
+        if (length == 0 || length > static_cast<DWORD>((std::numeric_limits<int>::max)()))
+            return std::unexpected("Invalid verified signer name length");
+        std::wstring name(length, L'\0');
+        if (CertGetNameStringW(certificate, type, flags, typeParameter, name.data(), length) != length)
+            return std::unexpected("Could not read the verified signer name");
+        name.pop_back();
+        if (name.find(L'\0') != std::wstring::npos)
+            return std::unexpected("Verified signer name contains an embedded NUL");
+        return name;
     }
 
-    if (BCryptFinishHash(hHash, hashBuf.data(), hashLen, 0) != 0)
-    { cleanHash(); cleanAlg(); return std::unexpected("BCryptFinishHash failed"); }
-
-    cleanHash();
-    cleanAlg();
-
-    std::string hex;
-    hex.reserve(hashLen * 2);
-    for (DWORD i = 0; i < hashLen; ++i)
+    bool NamesMatch(std::wstring_view first, std::wstring_view second)
     {
-        char nibbles[3];
-        std::snprintf(nibbles, sizeof(nibbles), "%02x", hashBuf[i]);
-        hex += nibbles;
-    }
-    return hex;
-}
-
-static std::expected<std::string, std::string> ComputeFileSHA1(const std::filesystem::path& filePath)
-{
-    BCRYPT_ALG_HANDLE hAlg = nullptr;
-    BCRYPT_HASH_HANDLE hHash = nullptr;
-    std::vector<BYTE> hashObj, hashBuf;
-
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA1_ALGORITHM, nullptr, 0) != 0)
-        return std::unexpected("BCryptOpenAlgorithmProvider failed");
-
-    auto cleanAlg = [&]{ if (hAlg) { BCryptCloseAlgorithmProvider(hAlg, 0); hAlg = nullptr; } };
-
-    DWORD objLen = 0, hashLen = 0, result = 0;
-    if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objLen, sizeof(DWORD), &result, 0) != 0)
-    { cleanAlg(); return std::unexpected("BCryptGetProperty(OBJECT_LENGTH) failed"); }
-    if (BCryptGetProperty(hAlg, BCRYPT_HASH_LENGTH, (PUCHAR)&hashLen, sizeof(DWORD), &result, 0) != 0)
-    { cleanAlg(); return std::unexpected("BCryptGetProperty(HASH_LENGTH) failed"); }
-
-    hashObj.resize(objLen);
-    hashBuf.resize(hashLen);
-
-    if (BCryptCreateHash(hAlg, &hHash, hashObj.data(), objLen, nullptr, 0, 0) != 0)
-    { cleanAlg(); return std::unexpected("BCryptCreateHash failed"); }
-
-    auto cleanHash = [&]{ if (hHash) { BCryptDestroyHash(hHash); hHash = nullptr; } };
-
-    std::ifstream file(filePath, std::ios::binary);
-    if (!file.is_open()) { cleanHash(); cleanAlg(); return std::unexpected(std::format("Failed to open '{}' for hashing", filePath.string())); }
-
-    constexpr std::size_t chunkSize = 65536;
-    std::vector<BYTE> buf(chunkSize);
-    for (;;)
-    {
-        file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(chunkSize));
-        const std::streamsize n = file.gcount();
-        if (n > 0 && BCryptHashData(hHash, buf.data(), static_cast<ULONG>(n), 0) != 0)
-        { cleanHash(); cleanAlg(); return std::unexpected("BCryptHashData failed"); }
-        if (!file)
-        {
-            if (!file.eof()) { cleanHash(); cleanAlg(); return std::unexpected("I/O error reading file for hashing"); }
-            break;
-        }
+        return !first.empty() && !second.empty() &&
+            CompareStringOrdinal(first.data(), static_cast<int>(first.size()),
+                                 second.data(), static_cast<int>(second.size()), TRUE) == CSTR_EQUAL;
     }
 
-    if (BCryptFinishHash(hHash, hashBuf.data(), hashLen, 0) != 0)
-    { cleanHash(); cleanAlg(); return std::unexpected("BCryptFinishHash failed"); }
-
-    cleanHash();
-    cleanAlg();
-
-    std::string hex;
-    hex.reserve(hashLen * 2);
-    for (DWORD i = 0; i < hashLen; ++i)
+    bool SamePublisher(const SignerIdentity& first, const SignerIdentity& second)
     {
-        char nibbles[3];
-        std::snprintf(nibbles, sizeof(nibbles), "%02x", hashBuf[i]);
-        hex += nibbles;
+        return NamesMatch(first.subject, second.subject) &&
+            first.issuerIsOrganization == second.issuerIsOrganization && NamesMatch(first.issuer, second.issuer);
     }
-    return hex;
-}
 
-// ============================================================================
-// Authenticode helpers (WinVerifyTrust - revocation checked, no lifetime flag)
-// ============================================================================
-
-static std::expected<void, std::string> VerifyAuthenticode(const std::wstring& filePath)
-{
-    WINTRUST_FILE_INFO fileInfo = {};
-    fileInfo.cbStruct = sizeof(WINTRUST_FILE_INFO);
-    fileInfo.pcwszFilePath = filePath.c_str();
-    fileInfo.hFile = nullptr;
-    fileInfo.pgKnownSubject = nullptr;
-
-    GUID wvtPolicyGuid = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-
-    WINTRUST_DATA wtData = {};
-    wtData.cbStruct = sizeof(WINTRUST_DATA);
-    wtData.pPolicyCallbackData = nullptr;
-    wtData.pSIPClientData = nullptr;
-    wtData.dwUIChoice = WTD_UI_NONE;
-    wtData.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
-    wtData.dwUnionChoice = WTD_CHOICE_FILE;
-    wtData.pFile = &fileInfo;
-    wtData.dwStateAction = WTD_STATEACTION_VERIFY;
-    wtData.hWVTStateData = nullptr;
-    wtData.pwszURLReference = nullptr;
-    // Do NOT set WTD_LIFETIME_SIGNING so time-stamped expired certs remain valid
-    wtData.dwProvFlags = WTD_REVOCATION_CHECK_CHAIN;
-    wtData.dwUIContext = 0;
-
-    const LONG lStatus = WinVerifyTrust(nullptr, &wvtPolicyGuid, &wtData);
-
-    // Release state data
-    wtData.dwStateAction = WTD_STATEACTION_CLOSE;
-    WinVerifyTrust(nullptr, &wvtPolicyGuid, &wtData);
-
-    if (lStatus != ERROR_SUCCESS)
-        return std::unexpected(std::format("WinVerifyTrust failed (status=0x{:08X})", static_cast<unsigned long>(lStatus)));
-    return {};
-}
-
-// ============================================================================
-// Case-insensitive hex string comparison (for checksum matching)
-// ============================================================================
-/**
- * \brief Quotes and escapes a single argument value for safe inclusion in a
- * CreateProcess command string that will be parsed by CommandLineToArgvW-style rules.
- * Duplicated from src/InstanceConfig.Updater.cpp's QuoteArg: this DLL is a separate
- * project/compilation unit that does not link against src/, so shared helpers are
- * intentionally kept as small local copies rather than introducing a cross-project
- * dependency (see PR history for src/Http.h for the same rationale).
- */
-static std::string QuoteArg(const std::string& arg)
-{
-    std::string out;
-    out.reserve(arg.size() + 4);
-    out += '"';
-    size_t backslashes = 0;
-    for (const char c : arg)
+    std::string Win32Error(std::string_view action, DWORD error)
     {
-        if (c == '\\')
-        {
-            ++backslashes;
-        }
-        else if (c == '"')
-        {
-            out.append(backslashes * 2, '\\');
-            out += "\\\"";
-            backslashes = 0;
-        }
-        else
-        {
-            out.append(backslashes, '\\');
-            out += c;
-            backslashes = 0;
-        }
+        return std::format("{} failed (Win32 error {})", action, error);
     }
-    out.append(backslashes * 2, '\\');
-    out += '"';
-    return out;
+
+    std::string Utf8(std::wstring_view value)
+    {
+        if (value.empty()) return {};
+        const auto size = static_cast<int>(value.size());
+        const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), size, nullptr, 0, nullptr, nullptr);
+        if (length == 0) return {};
+        std::string result(length, '\0');
+        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), size, result.data(), length, nullptr, nullptr))
+            return {};
+        return result;
+    }
+
+    constexpr char LowerAscii(char ch)
+    {
+        return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch + ('a' - 'A')) : ch;
+    }
+
+    struct ChecksumAlgorithm
+    {
+        LPCWSTR provider;
+        size_t hexLength;
+    };
+
+    std::expected<ChecksumAlgorithm, std::string> ParseChecksum(std::string algorithm, const std::string& checksum)
+    {
+        std::ranges::transform(algorithm, algorithm.begin(), LowerAscii);
+        const ChecksumAlgorithm info =
+            algorithm == "sha256" ? ChecksumAlgorithm{BCRYPT_SHA256_ALGORITHM, 64} :
+            algorithm == "sha1" ? ChecksumAlgorithm{BCRYPT_SHA1_ALGORITHM, 40} :
+            algorithm == "md5" ? ChecksumAlgorithm{BCRYPT_MD5_ALGORITHM, 32} :
+            ChecksumAlgorithm{nullptr, 0};
+        if (!info.provider)
+            return std::unexpected("Unsupported self-update checksum algorithm");
+        if (checksum.size() != info.hexLength || !std::ranges::all_of(checksum, [](char c)
+            { return (c >= '0' && c <= '9') || (LowerAscii(c) >= 'a' && LowerAscii(c) <= 'f'); }))
+            return std::unexpected("Invalid self-update checksum format");
+        return info;
+    }
+
+    std::expected<std::string, std::string> ComputeFileHash(HANDLE file, ChecksumAlgorithm algorithm)
+    {
+        BCRYPT_ALG_HANDLE rawAlgorithm = nullptr;
+        if (BCryptOpenAlgorithmProvider(&rawAlgorithm, algorithm.provider, nullptr, 0) != 0)
+            return std::unexpected("BCryptOpenAlgorithmProvider failed");
+        const UniqueAlgorithm provider(rawAlgorithm);
+
+        DWORD objectLength = 0, resultLength = 0;
+        if (BCryptGetProperty(provider.get(), BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objectLength),
+                              sizeof(objectLength), &resultLength, 0) != 0)
+            return std::unexpected("BCryptGetProperty(OBJECT_LENGTH) failed");
+        std::vector<BYTE> object(objectLength), digest(algorithm.hexLength / 2);
+        BCRYPT_HASH_HANDLE rawHash = nullptr;
+        if (BCryptCreateHash(provider.get(), &rawHash, object.data(), objectLength, nullptr, 0, 0) != 0)
+            return std::unexpected("BCryptCreateHash failed");
+        const UniqueHash hash(rawHash);
+
+        std::array<BYTE, 65536> buffer;
+        for (;;)
+        {
+            DWORD count = 0;
+            if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr))
+                return std::unexpected(Win32Error("Reading the downloaded updater", GetLastError()));
+            if (count == 0) break;
+            if (BCryptHashData(hash.get(), buffer.data(), count, 0) != 0)
+                return std::unexpected("BCryptHashData failed");
+        }
+        if (BCryptFinishHash(hash.get(), digest.data(), static_cast<ULONG>(digest.size()), 0) != 0)
+            return std::unexpected("BCryptFinishHash failed");
+        if (!SetFilePointerEx(file, LARGE_INTEGER{}, nullptr, FILE_BEGIN))
+            return std::unexpected(Win32Error("Rewinding the downloaded updater", GetLastError()));
+
+        constexpr char hex[] = "0123456789abcdef";
+        std::string result;
+        result.reserve(algorithm.hexLength);
+        for (const BYTE byte : digest)
+        {
+            result += hex[byte >> 4];
+            result += hex[byte & 0x0f];
+        }
+        return result;
+    }
+
+    struct TrustState
+    {
+        GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        WINTRUST_DATA data{};
+
+        ~TrustState()
+        {
+            if (data.hWVTStateData)
+            {
+                data.dwStateAction = WTD_STATEACTION_CLOSE;
+                WinVerifyTrust(INVALID_HANDLE_VALUE, &policy, &data);
+            }
+        }
+    };
+
+    std::expected<SignerIdentity, std::string> VerifyAuthenticode(const std::filesystem::path& path, HANDLE file)
+    {
+        WINTRUST_FILE_INFO fileInfo{};
+        fileInfo.cbStruct = sizeof(fileInfo);
+        fileInfo.pcwszFilePath = path.c_str();
+        fileInfo.hFile = file;
+
+        // Make sure signer zero corresponds to the signature Windows verified, even
+        // when an EXE contains nested secondary signatures.
+        WINTRUST_SIGNATURE_SETTINGS signature{};
+        signature.cbStruct = sizeof(signature);
+        signature.dwFlags = WSS_VERIFY_SPECIFIC;
+        signature.dwIndex = 0;
+
+        TrustState trust;
+        trust.data.cbStruct = sizeof(trust.data);
+        trust.data.dwUIChoice = WTD_UI_NONE;
+        trust.data.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
+        trust.data.dwUnionChoice = WTD_CHOICE_FILE;
+        trust.data.pFile = &fileInfo;
+        trust.data.dwStateAction = WTD_STATEACTION_VERIFY;
+        trust.data.pSignatureSettings = &signature;
+        // Keep timestamped signatures valid beyond the signing certificate's lifetime.
+        trust.data.dwProvFlags = WTD_REVOCATION_CHECK_CHAIN | WTD_DISABLE_MD2_MD4;
+
+        const LONG status = WinVerifyTrust(INVALID_HANDLE_VALUE, &trust.policy, &trust.data);
+        if (status != ERROR_SUCCESS)
+            return std::unexpected(std::format("WinVerifyTrust failed (status=0x{:08X})", static_cast<DWORD>(status)));
+
+        // Read the verified primary signer's leaf, not a certificate from the
+        // untrusted PKCS#7 bag or a timestamp countersigner.
+        auto* provider = trust.data.hWVTStateData ? WTHelperProvDataFromStateData(trust.data.hWVTStateData) : nullptr;
+        auto* signer = provider ? WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0) : nullptr;
+        auto* leaf = signer ? WTHelperGetProvCertFromChain(signer, 0) : nullptr;
+        if (!leaf || !leaf->pCert)
+            return std::unexpected("WinVerifyTrust did not return a verified signer certificate");
+        auto subject = CertificateName(leaf->pCert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0);
+        if (!subject) return std::unexpected(subject.error());
+        if (subject->empty()) return std::unexpected("Verified signer has no subject name");
+
+        // Match the same Windows subject representation as FromUpdaterBinary.
+        // Use the issuer organization so routine leaf and intermediate rollover
+        // can keep working without accepting a change of issuing organization.
+        char organizationOid[] = szOID_ORGANIZATION_NAME;
+        auto issuer = CertificateName(leaf->pCert, CERT_NAME_ATTR_TYPE, CERT_NAME_ISSUER_FLAG, organizationOid);
+        if (!issuer) return std::unexpected(issuer.error());
+        if (!issuer->empty())
+            return SignerIdentity{std::move(*subject), std::move(*issuer), true};
+
+        // Private CAs may not have an organization attribute; use their full
+        // issuer name rather than silently dropping the issuer comparison.
+        DWORD nameFormat = CERT_X500_NAME_STR;
+        issuer = CertificateName(leaf->pCert, CERT_NAME_RDN_TYPE, CERT_NAME_ISSUER_FLAG, &nameFormat);
+        if (!issuer) return std::unexpected(issuer.error());
+        if (issuer->empty()) return std::unexpected("Verified signer has no issuer name");
+        return SignerIdentity{std::move(*subject), std::move(*issuer), false};
+    }
+
+    struct Options
+    {
+        DWORD pid = 0;
+        std::filesystem::path original;
+        std::vector<std::string> urls;
+        std::string checksum;
+        std::string checksumAlg;
+        std::string proxy;
+        std::string dohUrl;
+        std::string logLevel;
+        bool noProxy = false;
+        bool silent = false;
+#if defined(NV_FLAGS_ALLOW_HTTP_DOWNLOAD)
+        bool allowLoopbackHttp = false;
+#else
+        static constexpr bool allowLoopbackHttp = false;
+#endif
+    };
+
+    std::expected<Options, std::string> ReadOptions()
+    {
+        int argc = 0;
+        const UniqueArgv argv(CommandLineToArgvW(GetCommandLineW(), &argc));
+        if (!argv) return std::unexpected("Failed to parse rundll32 command line");
+
+        Options options;
+        std::string primaryUrl;
+        // argv[1] is the quoted DLL path and entry point. Consume option values even
+        // if they start with '-', so manifest data cannot be interpreted as switches.
+        for (int i = 2; i < argc; ++i)
+        {
+            const std::wstring_view arg = argv.get()[i];
+            if (arg == L"--silent") options.silent = true;
+            else if (arg == L"--no-proxy") options.noProxy = true;
+#if defined(NV_FLAGS_ALLOW_HTTP_DOWNLOAD)
+            else if (arg == L"--allow-loopback-http") options.allowLoopbackHttp = true;
+#endif
+            else
+            {
+                if (++i >= argc) return std::unexpected("Missing self-updater option value");
+                const std::wstring_view wideValue = argv.get()[i];
+                if (arg == L"--path") options.original = std::filesystem::path(wideValue);
+                else
+                {
+                    auto value = Utf8(wideValue);
+                    if (value.empty()) return std::unexpected("Empty or invalid self-updater option value");
+                    if (arg == L"--url") primaryUrl = std::move(value);
+                    else if (arg == L"--mirror-url") options.urls.emplace_back(std::move(value));
+                    else if (arg == L"--checksum") options.checksum = std::move(value);
+                    else if (arg == L"--checksum-alg") options.checksumAlg = std::move(value);
+                    else if (arg == L"--proxy") options.proxy = std::move(value);
+                    else if (arg == L"--doh-url") options.dohUrl = std::move(value);
+                    else if (arg == L"--log-level") options.logLevel = std::move(value);
+                    else if (arg == L"--pid")
+                    {
+                        const auto end = value.data() + value.size();
+                        const auto result = std::from_chars(value.data(), end, options.pid);
+                        if (result.ec != std::errc{} || result.ptr != end)
+                            return std::unexpected("Invalid self-updater parent PID");
+                    }
+                    else return std::unexpected("Unknown self-updater option");
+                }
+            }
+        }
+        if (options.pid == 0 || primaryUrl.empty() || !options.original.is_absolute()
+            || !options.original.has_filename())
+            return std::unexpected("Missing or invalid self-updater PID, URL, or absolute path");
+        options.urls.insert(options.urls.begin(), std::move(primaryUrl));
+        return options;
+    }
+
+    std::expected<void, std::string> WaitForParent(DWORD pid)
+    {
+        const UniqueHandle process(OpenProcess(SYNCHRONIZE, FALSE, pid));
+        if (!process)
+        {
+            const DWORD error = GetLastError();
+            if (error == ERROR_INVALID_PARAMETER) return {}; // the parent may already have exited
+            return std::unexpected(Win32Error("Opening the self-updater parent process", error));
+        }
+        const DWORD wait = WaitForSingleObject(process.get(), 30000);
+        if (wait == WAIT_OBJECT_0) return {};
+        if (wait == WAIT_TIMEOUT) return std::unexpected("Timed out waiting for the self-updater parent process");
+        return std::unexpected(Win32Error("Waiting for the self-updater parent process", GetLastError()));
+    }
+
+    // HTTPS may redirect only to HTTPS. Explicitly enabled test HTTP is direct and
+    // loopback-only, with no redirects or proxy/DoH configuration.
+    enum class Transport { Https, LoopbackHttp };
+
+    std::expected<Transport, std::string> CheckUrl(const std::string& url, bool allowLoopbackHttp)
+    {
+        const auto separator = url.find("://");
+        if (separator == std::string::npos)
+            return std::unexpected("Missing self-updater URL scheme");
+        std::string prefix = url.substr(0, separator);
+        std::ranges::transform(prefix, prefix.begin(), LowerAscii);
+        const UniqueCurlUrl parsed(curl_url());
+        if (!parsed || curl_url_set(parsed.get(), CURLUPART_URL, url.c_str(), CURLU_DISALLOW_USER) != CURLUE_OK)
+            return std::unexpected("Invalid self-updater URL");
+        char* value = nullptr;
+        if (curl_url_get(parsed.get(), CURLUPART_SCHEME, &value, 0) != CURLUE_OK)
+            return std::unexpected("Missing self-updater URL scheme");
+        const UniqueCurlString scheme(value);
+        if (prefix == "https" && std::string_view(scheme.get()) == "https") return Transport::Https;
+#if defined(NV_FLAGS_ALLOW_HTTP_DOWNLOAD)
+        if (allowLoopbackHttp && prefix == "http" && std::string_view(scheme.get()) == "http")
+        {
+            // Check the literal host as well: curl canonicalizes alternate IPv4 spellings.
+            auto authority = std::string_view(url).substr(separator + 3);
+            authority = authority.substr(0, authority.find_first_of("/?#"));
+            const auto end = authority.starts_with('[') ? authority.find(']') + 1 : authority.find(':');
+            std::string literalHost(authority.substr(0, end));
+            std::ranges::transform(literalHost, literalHost.begin(), LowerAscii);
+            value = nullptr;
+            if (curl_url_get(parsed.get(), CURLUPART_HOST, &value, 0) == CURLUE_OK)
+            {
+                const UniqueCurlString host(value);
+                std::string name(host.get());
+                std::ranges::transform(name, name.begin(), LowerAscii);
+                if (name == literalHost && (name == "localhost" || name == "127.0.0.1" || name == "[::1]"))
+                    return Transport::LoopbackHttp;
+            }
+        }
+#else
+        (void)allowLoopbackHttp;
+#endif
+        return std::unexpected("Self-updater URLs must use HTTPS");
+    }
+
+    size_t WriteDownload(char* data, size_t size, size_t count, void* context) noexcept
+    {
+        // libcurl guarantees size == 1 for CURLOPT_WRITEFUNCTION.
+        DWORD written = 0;
+        if (size != 1 || !WriteFile(context, data, static_cast<DWORD>(count), &written, nullptr))
+            return 0;
+        return written;
+    }
+
+    std::expected<void, std::string> Download(const std::string& url, Transport transport, const Options& options,
+                                              HANDLE output)
+    {
+        if (!SetFilePointerEx(output, LARGE_INTEGER{}, nullptr, FILE_BEGIN) || !SetEndOfFile(output))
+            return std::unexpected(Win32Error("Resetting the staged updater", GetLastError()));
+        const UniqueCurl request(curl_easy_init());
+        if (!request) return std::unexpected("Could not initialize the updater download");
+
+        auto set = [&](CURLoption option, auto value)
+        {
+            return curl_easy_setopt(request.get(), option, value) == CURLE_OK;
+        };
+        const bool loopback = transport == Transport::LoopbackHttp;
+        if (!set(CURLOPT_PROTOCOLS_STR, loopback ? "http" : "https")
+            || !set(CURLOPT_REDIR_PROTOCOLS_STR, "https")
+            || !set(CURLOPT_FOLLOWLOCATION, loopback ? 0L : 1L)
+            || !set(CURLOPT_MAXREDIRS, 10L)
+            || !set(CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2))
+            || !set(CURLOPT_CONNECTTIMEOUT, 60L)
+            || !set(CURLOPT_LOW_SPEED_LIMIT, 1L)
+            || !set(CURLOPT_LOW_SPEED_TIME, 300L)
+            || !set(CURLOPT_URL, url.c_str())
+            || !set(CURLOPT_WRITEFUNCTION, static_cast<curl_write_callback>(WriteDownload))
+            || !set(CURLOPT_WRITEDATA, output))
+            return std::unexpected("Could not configure self-updater download policy");
+
+        if ((loopback || options.noProxy) && !set(CURLOPT_PROXY, ""))
+            return std::unexpected("Could not disable the self-updater proxy");
+        if (!loopback && !options.noProxy && !options.proxy.empty() && !set(CURLOPT_PROXY, options.proxy.c_str()))
+            return std::unexpected("Could not configure the self-updater proxy");
+        if (!loopback && !options.dohUrl.empty())
+        {
+            if (!CheckUrl(options.dohUrl, false))
+                return std::unexpected("Self-updater DoH resolver URL must use HTTPS");
+            if (!set(CURLOPT_DOH_URL, options.dohUrl.c_str()))
+                return std::unexpected("Could not configure the self-updater DoH resolver");
+        }
+
+        const CURLcode result = curl_easy_perform(request.get());
+        if (result != CURLE_OK) return std::unexpected(curl_easy_strerror(result));
+        long response = 0;
+        if (curl_easy_getinfo(request.get(), CURLINFO_RESPONSE_CODE, &response) != CURLE_OK || response != 200)
+            return std::unexpected(std::format("Expected HTTP 200, got {}", response));
+        if (!FlushFileBuffers(output))
+            return std::unexpected(Win32Error("Flushing the staged updater", GetLastError()));
+        return {};
+    }
+
+    std::expected<UniqueHandle, std::string> OpenForVerification(const std::filesystem::path& path)
+    {
+        UniqueHandle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (!file) return std::unexpected(Win32Error("Opening the updater for verification", GetLastError()));
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        if (!GetFileInformationByHandleEx(file.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)))
+            return std::unexpected(Win32Error("Inspecting the updater before verification", GetLastError()));
+        if ((attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+            return std::unexpected("Updater path is a directory or reparse point");
+        return file;
+    }
+
+    struct VerifiedFile
+    {
+        UniqueHandle handle;
+        SignerIdentity identity;
+    };
+
+    std::expected<VerifiedFile, std::string> VerifyDownload(const std::filesystem::path& path,
+                                                           const std::optional<ChecksumAlgorithm>& checksum,
+                                                           const std::string& expectedChecksum)
+    {
+        auto file = OpenForVerification(path);
+        if (!file) return std::unexpected(file.error());
+        if (checksum)
+        {
+            const auto hash = ComputeFileHash(file->get(), *checksum);
+            if (!hash) return std::unexpected(hash.error());
+            if (!std::ranges::equal(*hash, expectedChecksum, [](char lhs, char rhs) { return lhs == LowerAscii(rhs); }))
+                return std::unexpected("Self-updater checksum mismatch");
+        }
+        auto identity = VerifyAuthenticode(path, file->get());
+        if (!identity) return std::unexpected(identity.error());
+        return VerifiedFile{std::move(*file), std::move(*identity)};
+    }
+
+    struct Stage
+    {
+        std::filesystem::path directory;
+        std::filesystem::path payload;
+        std::filesystem::path backup;
+        bool created = false;
+        bool keepBackup = false;
+
+        ~Stage()
+        {
+            if (!created) return;
+            DeleteFileW(payload.c_str());
+            if (!keepBackup) RemoveDirectoryW(directory.c_str());
+        }
+    };
+
+    std::expected<void, std::string> CreateStage(Stage& stage, const std::filesystem::path& workDir)
+    {
+        for (int attempt = 0; attempt < 8; ++attempt)
+        {
+            unsigned long long nonce = 0;
+            if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&nonce), sizeof(nonce),
+                                BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+                return std::unexpected("Failed to generate a self-updater staging directory name");
+            stage.directory = workDir / std::format(L".vicius-update-{:016x}", nonce);
+            stage.payload = stage.directory / L"download.exe";
+            stage.backup = stage.directory / L"backup.exe";
+            if (CreateDirectoryW(stage.directory.c_str(), nullptr))
+            {
+                stage.created = true;
+                return {};
+            }
+            const DWORD error = GetLastError();
+            if (error != ERROR_ALREADY_EXISTS)
+                return std::unexpected(Win32Error("Creating the self-updater staging directory", error));
+        }
+        return std::unexpected("Failed to reserve a unique self-updater staging directory");
+    }
+
+    std::expected<void, std::string> RestoreBackup(Stage& stage, const std::filesystem::path& original,
+                                                   std::string_view action, DWORD operationError)
+    {
+        if (MoveFileExW(stage.backup.c_str(), original.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            stage.keepBackup = false;
+            return std::unexpected(Win32Error(action, operationError) + "; the original updater was restored");
+        }
+        const DWORD error = GetLastError();
+        return std::unexpected(std::format("{}; {}. The original is preserved at '{}'",
+                                          Win32Error(action, operationError), Win32Error("Restoring the original updater", error),
+                                          Utf8(stage.backup.native())));
+    }
+
+    std::expected<void, std::string> SwapAndRelaunch(Stage& stage, const std::filesystem::path& original,
+                                                     const std::filesystem::path& workDir,
+                                                     UniqueHandle& installed, UniqueHandle& download)
+    {
+        // A Windows filename cannot contain a double quote. Build the writable command
+        // line before the first move, and pin the executable via lpApplicationName.
+        std::wstring command = L"\"" + original.native() + L"\" --install --skip-self-update";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION process{};
+
+        if (!MoveFileExW(original.c_str(), stage.backup.c_str(), MOVEFILE_WRITE_THROUGH))
+            return std::unexpected(Win32Error("Backing up the original updater", GetLastError()));
+        stage.keepBackup = true;
+
+        auto restore = [&](std::string_view action, DWORD error)
+        {
+            installed.reset();
+            download.reset();
+            return RestoreBackup(stage, original, action, error);
+        };
+        if (!MoveFileExW(stage.payload.c_str(), original.c_str(), MOVEFILE_WRITE_THROUGH))
+            return restore("Moving the verified updater into place", GetLastError());
+
+        if (!CreateProcessW(original.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                            nullptr, workDir.c_str(), &startup, &process))
+            return restore("Starting the verified updater", GetLastError());
+        const UniqueHandle child(process.hProcess), thread(process.hThread);
+        return {};
+    }
+
+    std::expected<void, std::string> Update(const Options& options)
+    {
+        std::optional<ChecksumAlgorithm> checksum;
+        if (!options.checksum.empty())
+        {
+            const auto algorithm = ParseChecksum(options.checksumAlg.empty() ? "sha256" : options.checksumAlg,
+                                                 options.checksum);
+            if (!algorithm) return std::unexpected(algorithm.error());
+            checksum = *algorithm;
+        }
+        else if (!options.checksumAlg.empty())
+            return std::unexpected("Checksum algorithm was supplied without a checksum");
+
+        if (const auto wait = WaitForParent(options.pid); !wait)
+            return std::unexpected(wait.error());
+
+        curlpp::Cleanup curl;
+        const auto workDir = options.original.parent_path();
+        Stage stage;
+        if (const auto staged = CreateStage(stage, workDir); !staged)
+            return std::unexpected(staged.error());
+
+        std::string lastError = "No download candidates";
+        for (size_t i = 0; i < options.urls.size(); ++i)
+        {
+            const auto transport = CheckUrl(options.urls[i], options.allowLoopbackHttp);
+            if (!transport)
+            {
+                lastError = transport.error();
+                spdlog::warn("Skipping self-updater candidate {}: {}", i + 1, lastError);
+                continue;
+            }
+            bool downloaded = false;
+            {
+                const UniqueHandle output(CreateFileW(stage.payload.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                                      FILE_ATTRIBUTE_NORMAL, nullptr));
+                if (!output) return std::unexpected(Win32Error("Opening the staged updater for download", GetLastError()));
+                for (int attempt = 1; attempt <= 3; ++attempt)
+                {
+                    if (auto result = Download(options.urls[i], *transport, options, output.get()))
+                    {
+                        downloaded = true;
+                        break;
+                    }
+                    else lastError = result.error();
+                    spdlog::warn("Self-updater candidate {}, attempt {}: {}", i + 1, attempt, lastError);
+                }
+            }
+            if (!downloaded)
+            {
+                if (!DeleteFileW(stage.payload.c_str()))
+                    return std::unexpected(Win32Error("Removing the failed download", GetLastError()));
+                continue;
+            }
+
+            auto candidate = VerifyDownload(stage.payload, checksum, options.checksum);
+            if (!candidate)
+            {
+                lastError = candidate.error();
+                spdlog::warn("Self-updater candidate {} failed verification: {}", i + 1, lastError);
+                if (!DeleteFileW(stage.payload.c_str()))
+                    return std::unexpected(Win32Error("Removing the unverified download", GetLastError()));
+                continue;
+            }
+            auto installed = OpenForVerification(options.original);
+            if (!installed) return std::unexpected("Installed updater: " + installed.error());
+            const auto installedIdentity = VerifyAuthenticode(options.original, installed->get());
+            if (!installedIdentity) return std::unexpected("Installed updater: " + installedIdentity.error());
+            if (!SamePublisher(candidate->identity, *installedIdentity))
+            {
+                lastError = "Downloaded updater's verified publisher does not match the installed updater";
+                spdlog::warn("Self-updater candidate {} failed verification: {}", i + 1, lastError);
+                candidate->handle.reset();
+                if (!DeleteFileW(stage.payload.c_str()))
+                    return std::unexpected(Win32Error("Removing the unverified download", GetLastError()));
+                continue;
+            }
+
+            if (const auto swapped = SwapAndRelaunch(stage, options.original, workDir, *installed, candidate->handle); !swapped)
+                return std::unexpected(swapped.error());
+            installed->reset();
+            if (!DeleteFileW(stage.backup.c_str()))
+            {
+                const DWORD error = GetLastError();
+                // The ADS hosting this DLL may keep the backup mapped until rundll32 exits.
+                if (!MoveFileExW(stage.backup.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT))
+                    spdlog::warn("Could not remove updater backup '{}' (Win32 error {})",
+                                 Utf8(stage.backup.native()), error);
+                else
+                    MoveFileExW(stage.directory.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+            else stage.keepBackup = false;
+            spdlog::info("Installed and launched the verified updater");
+            return {};
+        }
+        return std::unexpected("Self-updater candidates exhausted: " + lastError);
+    }
 }
-
-static bool IHexEqual(const std::string& a, const std::string& b)
-{
-    if (a.size() != b.size()) return false;
-    return std::equal(a.begin(), a.end(), b.begin(),
-                      [](unsigned char ca, unsigned char cb)
-                      { return std::tolower(ca) == std::tolower(cb); });
-}
-
-static std::string GetRandomString()
-{
-    std::string str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
-
-    std::random_device rd;
-    std::mt19937 generator(rd());
-
-    std::ranges::shuffle(str, generator);
-
-    return str.substr(0, 8);
-}
-
 
 EXTERN_C DLL_API void CALLBACK PerformUpdate(HWND hwnd, HINSTANCE hinst, LPSTR lpszCmdLine, int nCmdShow)
 {
@@ -251,540 +651,29 @@ EXTERN_C DLL_API void CALLBACK PerformUpdate(HWND hwnd, HINSTANCE hinst, LPSTR l
     UNREFERENCED_PARAMETER(lpszCmdLine);
     UNREFERENCED_PARAMETER(nCmdShow);
 
-    int nArgs;
-
-    LPWSTR* szArglist = CommandLineToArgvW(GetCommandLineW(), &nArgs);
-    // even with no arguments passed, this is expected to succeed
-    if (nullptr == szArglist)
-    {
-        return;
-    }
-
-    struct ArglistDeleter { LPWSTR* p; ~ArglistDeleter() { if (p) LocalFree(p); } } arglistGuard{szArglist};
-
-    std::vector<const char*> argv;
-    std::vector<std::string> narrow;
-
-    for (int i = 0; i < nArgs; i++)
-    {
-        // Windows gives us wide only, convert each to narrow
-        narrow.push_back(ConvertWideToANSI(std::wstring(szArglist[i])));
-    }
-
-    argv.resize(nArgs);
-    std::ranges::transform(narrow, argv.begin(), [](const std::string& arg) { return arg.c_str(); });
-
-    argv.push_back(nullptr);
-
-    argh::parser cmdl;
-
-    cmdl.add_params({
-        "--pid",           // PID of the parent process
-        "--url",           // latest updater download URL
-        "--path",          // the target file path
-        "--checksum",      // expected SHA256 hex digest of downloaded file
-        "--checksum-alg",  // checksum algorithm: sha256 (default), sha1
-        "--log-level",
-        "--proxy",         // explicit proxy URL, e.g. "http://proxy.corp:8080"
-        "--doh-url",       // DNS-over-HTTPS resolver URL
-    });
-
-    // --mirror-url is multi-value; collect all occurrences after parsing
-    // (argh does not natively support repeated params, so we scan argv manually)
-    cmdl.add_params({"--mirror-url"});
-
-    // we now have the same format as a classic main argv to parse
-    cmdl.parse(nArgs, argv.data());
-
-    const auto logLevel = magic_enum::enum_cast<spdlog::level::level_enum>(cmdl("--log-level").str());
-
-    auto sink = std::make_shared<spdlog::sinks::msvc_sink_mt>(false);
-
-    // override log level, if provided by CLI
-    if (logLevel.has_value())
-    {
-        sink->set_level(logLevel.value());
-    }
-    else
-    {
-        sink->set_level(spdlog::level::debug);
-    }
-
-    auto logger = std::make_shared<spdlog::logger>("vicius-self-updater", sink);
-
-    // override log level, if provided by CLI
-    if (logLevel.has_value())
-    {
-        logger->set_level(logLevel.value());
-        logger->flush_on(logLevel.value());
-    }
-    else
-    {
-        logger->set_level(spdlog::level::info);
-        logger->flush_on(spdlog::level::info);
-    }
-
-    set_default_logger(logger);
-
-    bool silent = cmdl[{"--silent"}];
-    spdlog::debug("silent = {}", silent);
-
-    std::string url;
-    if (!(cmdl({"--url"}) >> url))
-    {
-        spdlog::critical("--url parameter missing");
-        return;
-    }
-
-    // Collect all --mirror-url values by scanning argv manually (argh returns only
-    // the last occurrence for repeated params).
-    std::vector<std::string> mirrorUrls;
-    for (int i = 0; i < nArgs - 1; ++i)
-    {
-        if (narrow[i] == "--mirror-url")
-            mirrorUrls.push_back(narrow[i + 1]);
-    }
-
-    // Optional network resilience params forwarded by RunSelfUpdater.
-    const std::string proxyUrl  = cmdl({"--proxy"}).str();
-    const std::string dohUrl    = cmdl({"--doh-url"}).str();
-    // --no-proxy signals ProxyMode::None: forces direct connection, overrides any env-var proxy.
-    const bool noProxy = cmdl[{"--no-proxy"}];
-
-    int pid;
-    if (!(cmdl({"--pid"}) >> pid))
-    {
-        spdlog::critical("--pid parameter missing");
-        return;
-    }
-
-    if (!cmdl({"--path"}))
-    {
-        spdlog::critical("--path parameter missing");
-        return;
-    }
-
-    // Optional integrity parameters
-    const std::string expectedChecksum = cmdl({"--checksum"}).str();
-    const std::string checksumAlg = [&]
-    {
-        std::string alg = cmdl({"--checksum-alg"}).str();
-        std::ranges::transform(alg, alg.begin(), ::tolower);
-        return alg.empty() ? std::string("sha256") : alg;
-    }();
-
-    if (!expectedChecksum.empty())
-    {
-        spdlog::info("Checksum verification requested: alg={} expected={}", checksumAlg, expectedChecksum);
-    }
-    else
-    {
-        spdlog::warn("No --checksum provided; self-update will proceed without checksum verification");
-    }
-
-    std::filesystem::path original = cmdl({"--path"}).str();
-    spdlog::debug("original = {}", original.string());
-    const auto workDir = original.parent_path();
-
-    // Backup name - remains on same drive so rename is atomic
-    std::filesystem::path backupName(GetRandomString() + ".bak");
-    std::filesystem::path backup = workDir / backupName;
-    std::string backupFile = backup.string();
-    spdlog::debug("backup = {}", backupFile);
-
-    // Download to a separate temp file first, then verify before swapping
-    std::filesystem::path downloadName(GetRandomString() + ".tmp");
-    std::filesystem::path downloadPath = workDir / downloadName;
-    std::string downloadFile = downloadPath.string();
-    spdlog::debug("downloadFile = {}", downloadFile);
-
-    curlpp::Cleanup myCleanup;
-    HANDLE hProcess = nullptr;
-    int retries = 20; // 2 seconds timeout
-
-    // wait until parent is no more
-    do
-    {
-        if (hProcess) CloseHandle(hProcess);
-
-        // we failed and bail since the rest of the logic will not work
-        if (--retries < 1)
-        {
-            spdlog::critical("Waiting for process with PID {} to end timed out", pid);
-            return;
-        }
-
-        hProcess = OpenProcess(
-            PROCESS_QUERY_INFORMATION,
-            FALSE,
-            pid
-        );
-
-        spdlog::debug("hProcess = {}", fmt::ptr(hProcess));
-        spdlog::debug("GetLastError = {}", GetLastError());
-
-        if (hProcess)
-        {
-            DWORD exitCode = 0;
-            GetExitCodeProcess(hProcess, &exitCode);
-
-            spdlog::debug("exitCode = {}", exitCode);
-
-            if (exitCode == ERROR_SUCCESS || exitCode == 201 /* NV_S_SELF_UPDATER */)
-            {
-                spdlog::debug("Process exited with code {}", exitCode);
-                CloseHandle(hProcess);
-                break;
-            }
-
-            Sleep(100);
-        }
-    }
-    while (hProcess);
-
-    // Build ordered download candidate list: primary URL first, then mirrors.
-    std::vector<std::string> candidateUrls;
-    candidateUrls.push_back(url);
-    for (const auto& m : mirrorUrls)
-        candidateUrls.push_back(m);
-
-    spdlog::debug("Self-updater has {} download candidate(s)", candidateUrls.size());
-
-    std::ofstream outStream;
-    const std::ios_base::iostate exceptionMask = outStream.exceptions() | std::ios::failbit;
-    outStream.exceptions(exceptionMask);
-
-    auto RestoreBackup = [&]()
-    {
-        // Clean up the failed download temp file first (it is always disposable).
-        if (std::filesystem::exists(downloadPath))
-        {
-            if (DeleteFileA(downloadFile.c_str()) == FALSE)
-            {
-                MoveFileExA(downloadFile.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-            }
-        }
-
-        // Restore original from backup.  Only remove the backup after a confirmed copy;
-        // if CopyFileA fails, keep the backup intact so the user can recover manually.
-        if (std::filesystem::exists(backup))
-        {
-            if (CopyFileA(backupFile.c_str(), original.string().c_str(), FALSE) != FALSE)
-            {
-                SetFileAttributesA(original.string().c_str(), FILE_ATTRIBUTE_NORMAL);
-                spdlog::info("Restored backup to {}", original.string());
-
-                // Backup is no longer needed - remove it.
-                if (DeleteFileA(backupFile.c_str()) == FALSE)
-                {
-                    MoveFileExA(backupFile.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-                }
-            }
-            else
-            {
-                spdlog::error("CRITICAL: failed to restore {} from backup {} (error: {}). "
-                              "The backup is preserved at that path for manual recovery.",
-                              original.string(), backupFile, GetLastError());
-                // Do NOT delete the backup - it is the only good copy left.
-            }
-        }
-    };
-
     try
     {
-        // Move the original to a hidden backup (frees the target filename for the final rename)
-        MoveFileA(original.string().c_str(), backupFile.c_str());
-        SetFileAttributesA(backupFile.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
-        spdlog::debug("Moved original {} to backup {}", original.string(), backupFile);
-
-        // Download to the separate temp file, trying each candidate URL in turn.
-        bool downloadOk = false;
-        bool redirectPolicyFailed = false;
-        for (size_t urlIdx = 0; urlIdx < candidateUrls.size(); ++urlIdx)
+        const auto options = ReadOptions();
+        if (!options)
         {
-            const auto& candidateUrl = candidateUrls[urlIdx];
-            spdlog::info("Downloading {} to {} (candidate {}/{})",
-                         candidateUrl, downloadFile, urlIdx + 1, candidateUrls.size());
-
-            constexpr int kMaxRetries = 3;
-            for (int attempt = 0; attempt < kMaxRetries; ++attempt)
-            {
-                // Truncate the temp file before each attempt.
-                try
-                {
-                    if (outStream.is_open()) outStream.close();
-                    outStream.open(downloadPath, std::ios::binary | std::ios::trunc);
-                }
-                catch (...)
-                {
-                    spdlog::error("Failed to open temp file for writing");
-                    break;
-                }
-
-                try
-                {
-                    curlpp::Easy req;
-                    req.setOpt(curlpp::options::Url(candidateUrl));
-                    req.setOpt(curlpp::options::FollowLocation(true));
-                    // An https:// self-update URL that redirects to plain http:// is a TLS-downgrade
-                    // vector; Authenticode + checksum verification below still gate the swap, but
-                    // there is no reason to ever let the transport itself downgrade.
-                    // Abort (do not retry/failover) if the option cannot be applied — without it
-                    // the handle would follow redirects under libcurl's default protocol allow-list.
-                    if (const CURLcode redirRc = curl_easy_setopt(req.getHandle(), CURLOPT_REDIR_PROTOCOLS_STR, "https");
-                        redirRc != CURLE_OK)
-                    {
-                        try { outStream.close(); } catch (...) {}
-                        spdlog::error("CURLOPT_REDIR_PROTOCOLS_STR failed: {}", curl_easy_strerror(redirRc));
-                        redirectPolicyFailed = true;
-                        break;
-                    }
-                    req.setOpt(curlpp::options::ConnectTimeout(60L));
-                    req.setOpt(curlpp::options::LowSpeedLimit(1L));
-                    req.setOpt(curlpp::options::LowSpeedTime(300L)); // 5 min stall timeout
-
-                    if (!proxyUrl.empty())
-                        req.setOpt(curlpp::options::Proxy(proxyUrl));
-                    else if (noProxy)
-                        req.setOpt(curlpp::options::Proxy(std::string{})); // force direct, suppress env-var proxy
-
-                    if (!dohUrl.empty())
-                        curl_easy_setopt(req.getHandle(), CURLOPT_DOH_URL, dohUrl.c_str());
-
-                    // Stream body directly to file
-                    auto writeCallback = [&](char* ptr, size_t size, size_t nmemb) -> size_t
-                    {
-                        const size_t bytes = size * nmemb;
-                        if (ptr == nullptr || bytes == 0) return bytes;
-                        try { outStream.write(ptr, static_cast<std::streamsize>(bytes)); return bytes; }
-                        catch (...) { return 0; }
-                    };
-                    req.setOpt(curlpp::options::WriteFunction(writeCallback));
-
-                    req.perform();
-
-                    // libcurl does not throw on HTTP error codes — check explicitly.
-                    long httpCode = 0;
-                    curl_easy_getinfo(req.getHandle(), CURLINFO_RESPONSE_CODE, &httpCode);
-
-                    try { outStream.close(); } catch (...) {}
-
-                    if (httpCode >= 400)
-                    {
-                        spdlog::error("Download attempt {}/{} from {} returned HTTP {}",
-                                      attempt + 1, kMaxRetries, candidateUrl, httpCode);
-                        if (attempt + 1 < kMaxRetries)
-                            Sleep(2000);
-                        // downloadOk stays false; attempt loop continues
-                    }
-                    else
-                    {
-                        downloadOk = true;
-                        spdlog::info("Download finished from {}", candidateUrl);
-                        break; // success — exit attempt loop
-                    }
-                }
-                catch (const curlpp::RuntimeError& e)
-                {
-                    try { outStream.close(); } catch (...) {}
-                    spdlog::error("Download attempt {}/{} from {} failed: {}", attempt + 1, kMaxRetries, candidateUrl, e.what());
-                    if (attempt + 1 < kMaxRetries)
-                        Sleep(2000);
-                }
-                catch (...)
-                {
-                    try { outStream.close(); } catch (...) {}
-                    spdlog::error("Download attempt {}/{} from {} failed with unknown error", attempt + 1, kMaxRetries, candidateUrl);
-                    if (attempt + 1 < kMaxRetries)
-                        Sleep(2000);
-                }
-            }
-
-            if (downloadOk || redirectPolicyFailed)
-                break; // exit mirror loop
-
-            spdlog::warn("All attempts failed for candidate {}, trying next mirror if available", candidateUrl);
-        }
-
-        if (!downloadOk)
-        {
-            spdlog::error("All download candidates exhausted");
-            RestoreBackup();
-            if (!silent)
-                MessageBoxA(hwnd, "Failed to download the updater binary from all mirrors.",
-                            "Self-update failed", MB_ICONERROR | MB_OK);
+            spdlog::error("{}", options.error());
             return;
         }
+        auto sink = std::make_shared<spdlog::sinks::msvc_sink_mt>(false);
+        auto logger = std::make_shared<spdlog::logger>("vicius-self-updater", sink);
+        logger->set_level(magic_enum::enum_cast<spdlog::level::level_enum>(options->logLevel).value_or(spdlog::level::info));
+        spdlog::set_default_logger(std::move(logger));
 
-        spdlog::info("Download finished");
-
-        // ----------------------------------------------------------------
-        // Integrity verification before swap
-        // ----------------------------------------------------------------
-
-        // 1. Checksum verification
-        if (!expectedChecksum.empty())
+        if (const auto updated = Update(*options); !updated)
         {
-            std::expected<std::string, std::string> hashResult;
-
-            if (checksumAlg == "sha256" || checksumAlg.empty())
-            {
-                hashResult = ComputeFileSHA256(downloadPath);
-            }
-            else if (checksumAlg == "sha1")
-            {
-                hashResult = ComputeFileSHA1(downloadPath);
-            }
-            else
-            {
-                spdlog::error("Unknown checksum algorithm: {}", checksumAlg);
-                RestoreBackup();
-                if (!silent)
-                    MessageBoxA(hwnd, "Unknown checksum algorithm in self-update arguments.",
-                                "Self-update verification failed", MB_ICONERROR | MB_OK);
-                return;
-            }
-
-            if (!hashResult)
-            {
-                spdlog::error("Failed to compute checksum of downloaded file {}: {}", downloadFile, hashResult.error());
-                RestoreBackup();
-                if (!silent)
-                    MessageBoxA(hwnd, "Failed to compute checksum of the downloaded updater binary.",
-                                "Self-update verification failed", MB_ICONERROR | MB_OK);
-                return;
-            }
-
-            spdlog::debug("Checksum: computed={} expected={}", *hashResult, expectedChecksum);
-
-            if (!IHexEqual(*hashResult, expectedChecksum))
-            {
-                spdlog::error("Checksum MISMATCH: computed {} != expected {}", *hashResult, expectedChecksum);
-                RestoreBackup();
-                if (!silent)
-                    MessageBoxA(hwnd,
-                                "The downloaded updater binary checksum does not match the expected value.\n"
-                                "The download may have been corrupted or tampered with.",
-                                "Self-update verification failed", MB_ICONERROR | MB_OK);
-                return;
-            }
-
-            spdlog::info("Checksum verification PASSED");
+            spdlog::error("Self-update failed: {}", updated.error());
+            if (!options->silent)
+                MessageBoxW(hwnd, L"Could not verify or install the downloaded updater. See the debug log for details.",
+                            L"Self-update failed", MB_ICONERROR | MB_OK);
         }
-
-        // 2. Authenticode / WinVerifyTrust verification
-        const auto sigResult = VerifyAuthenticode(downloadPath.wstring());
-
-        if (!sigResult)
-        {
-            // An unsigned binary is treated as suspicious in self-update context
-            spdlog::error("Authenticode verification FAILED for downloaded updater binary {}: {}", downloadFile, sigResult.error());
-            RestoreBackup();
-            if (!silent)
-                MessageBoxA(hwnd,
-                            "The downloaded updater binary does not have a valid Authenticode signature.\n"
-                            "Self-update has been aborted for security reasons.",
-                            "Self-update verification failed", MB_ICONERROR | MB_OK);
-            return;
-        }
-
-        spdlog::info("Authenticode verification PASSED");
-
-        // ----------------------------------------------------------------
-        // Verification passed - swap into place
-        // ----------------------------------------------------------------
-        if (!MoveFileA(downloadFile.c_str(), original.string().c_str()))
-        {
-            spdlog::error("Failed to rename {} to {} (error: {})",
-                          downloadFile, original.string(), GetLastError());
-            RestoreBackup();
-            return;
-        }
-
-        spdlog::info("Swapped verified download into {}", original.string());
-
-        // Clean up the backup
-        if (DeleteFileA(backupFile.c_str()) == FALSE)
-        {
-            spdlog::warn("Failed to delete backup {}, scheduling removal on reboot", backupFile);
-            MoveFileExA(backupFile.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-        }
-
-        spdlog::info("Spawning main process install procedure");
-
-        STARTUPINFOA si = {sizeof(STARTUPINFOA)};
-        PROCESS_INFORMATION pi{};
-
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-
-        const std::string originalStr = original.string();
-
-        std::stringstream argsStream;
-        // build CLI args; argv[0] is quoted consistently with lpApplicationName below
-        // instead of relying on std::filesystem::path's own (differently-escaping)
-        // ostream inserter.
-        argsStream
-            << QuoteArg(originalStr) // main executable
-            << " --install" // install steps might have changed in new version
-            << " --skip-self-update"; // extra protection to not end up in a loop
-        const auto launchArgs = argsStream.str();
-        spdlog::debug("launchArgs = {}", launchArgs);
-
-        // lpApplicationName is the already-resolved, absolute path to the just-swapped-in
-        // main executable, so it is passed explicitly rather than relying on lpCommandLine
-        // parsing/searching to find it. CreateProcessA may write into lpCommandLine while
-        // parsing/expanding arguments, so it must be a writable buffer, never a
-        // std::string's internal storage (even via const_cast).
-        std::vector<char> cmdLineBuf(launchArgs.begin(), launchArgs.end());
-        cmdLineBuf.push_back('\0');
-
-        if (!CreateProcessA(
-            originalStr.c_str(),
-            cmdLineBuf.data(),
-            nullptr,
-            nullptr,
-            FALSE,
-            CREATE_NO_WINDOW,
-            nullptr,
-            workDir.string().c_str(),
-            &si,
-            &pi
-        ))
-        {
-            spdlog::error("Failed to run main process, error: {}", GetLastError());
-            return;
-        }
-
-        spdlog::debug("Process launched");
-
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-
-        spdlog::info("Finished successfully, exiting self-updater");
-        return;
-    }
-    catch (curlpp::RuntimeError& e)
-    {
-        spdlog::error("Runtime error: {}", e.what());
-        if (!silent) MessageBoxA(hwnd, e.what(), "Runtime error", MB_ICONERROR | MB_OK);
-    }
-    catch (curlpp::LogicError& e)
-    {
-        spdlog::error("Logic error: {}", e.what());
-        if (!silent) MessageBoxA(hwnd, e.what(), "Logic error", MB_ICONERROR | MB_OK);
-    }
-    catch (std::ios_base::failure& e)
-    {
-        spdlog::error("I/O error: {}", e.what());
-        if (!silent) MessageBoxA(hwnd, e.what(), "I/O error", MB_ICONERROR | MB_OK);
     }
     catch (...)
     {
-        spdlog::error("Unknown error during self-update");
+        OutputDebugStringW(L"Vicius: unexpected error during self-update.\n");
     }
-
-    // Restore original on any unhandled failure
-    RestoreBackup();
-    spdlog::warn("Finished with errors - original binary restored");
 }

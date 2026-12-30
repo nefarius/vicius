@@ -5,7 +5,8 @@
 bool models::InstanceConfig::DownloadReleaseAsync(int releaseIndex, curl_progress_callback progressFn)
 {
     // fail if already in-progress
-    if (downloadTask.has_value())
+    if (downloadTask.has_value() || releaseIndex < 0 ||
+        static_cast<std::size_t>(releaseIndex) >= GetReleases().size())
     {
         return false;
     }
@@ -23,7 +24,7 @@ bool models::InstanceConfig::DownloadReleaseAsync(int releaseIndex, curl_progres
         return std::nullopt;
     }
 
-    const std::future_status futureStatus = downloadTask->wait_for(std::chrono::milliseconds(1));
+    const std::future_status futureStatus = downloadTask->wait_for(std::chrono::seconds(0));
 
     DownloadStatus status{};
     status.isDownloading = futureStatus == std::future_status::timeout;
@@ -51,7 +52,14 @@ bool models::InstanceConfig::DownloadReleaseAsync(int releaseIndex, curl_progres
     return status;
 }
 
-void models::InstanceConfig::ResetReleaseDownloadState() { downloadTask.reset(); }
+void models::InstanceConfig::ResetReleaseDownloadState()
+{
+    // Destroying the last future for a running std::async task can block the UI thread.
+    if (downloadTask && downloadTask->wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    {
+        downloadTask.reset();
+    }
+}
 
 void models::InstanceConfig::RequestAbortDownload()
 {

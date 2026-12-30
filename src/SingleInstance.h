@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <expected>
+#include "Raii.h"
 
 namespace single_instance
 {
@@ -14,7 +15,7 @@ namespace single_instance
     {
         /** This process now owns the single-instance lock. */
         Primary,
-        /** Another process already owns the lock; activation was signaled. */
+        /** Another process holds the lock or it is inaccessible; activation is best effort. */
         Duplicate,
     };
 
@@ -51,7 +52,7 @@ namespace single_instance
          * Safe to pass to \c MsgWaitForMultipleObjectsEx; a \c WAIT_OBJECT_0 on this
          * handle already consumed the signal, so call \c ActivateWindow directly.
          */
-        [[nodiscard]] HANDLE GetActivationEvent() const { return activateEvent_; }
+        [[nodiscard]] HANDLE GetActivationEvent() const { return activateEvent_.get(); }
 
         /** Restores and best-effort focuses \p hwnd (no-op if null / invalid). */
         static void ActivateWindow(HWND hwnd);
@@ -59,13 +60,11 @@ namespace single_instance
     private:
         friend struct AcquireResult;
 
-        Guard(HANDLE mutex, HANDLE activateEvent, bool ownsMutex) noexcept;
+        // Adopts a mutex already owned by the current thread.
+        Guard(winapi::UniqueHandle mutex, winapi::UniqueHandle activateEvent) noexcept;
 
-        void Release() noexcept;
-
-        HANDLE mutex_{nullptr};
-        HANDLE activateEvent_{nullptr};
-        bool ownsMutex_{false};
+        winapi::UniqueHandle mutex_;
+        winapi::UniqueHandle activateEvent_;
     };
 
     /**

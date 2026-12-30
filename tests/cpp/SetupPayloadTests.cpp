@@ -90,8 +90,11 @@ namespace
 int main()
 {
     using setuppayload::ExtensionFromUrl;
+    using setuppayload::IsShellScriptExtension;
     using setuppayload::LooksLikeCompoundFile;
+    using setuppayload::LooksLikeScriptText;
     using setuppayload::LooksLikeText;
+    using setuppayload::NormalizeArchivePath;
 
     ExpectEq("msi url", ExtensionFromUrl("https://buildbot.example/builds/Vestigo/latest/Vestigo.msi"), "msi");
     ExpectEq("upper exe", ExtensionFromUrl("https://example.com/setup.EXE"), "exe");
@@ -104,7 +107,11 @@ int main()
     ExpectEq("backslash", ExtensionFromUrl("https://example.com/dir\\payload.MSI"), "msi");
 
     ExpectNone("no extension", ExtensionFromUrl("https://example.com/artifact"));
+    ExpectNone("host only", ExtensionFromUrl("https://example.com"));
+    ExpectNone("host with query", ExtensionFromUrl("https://example.com?name=setup.msi"));
+    ExpectNone("host with slash", ExtensionFromUrl("https://example.com/"));
     ExpectNone("trailing slash", ExtensionFromUrl("https://example.com/dir/"));
+    ExpectNone("dotted directory", ExtensionFromUrl("https://example.com/setup.msi/"));
     ExpectNone("empty extension", ExtensionFromUrl("https://example.com/file."));
     ExpectNone("nine chars", ExtensionFromUrl("https://example.com/file.abcdefghi"));
     ExpectNone("hyphen", ExtensionFromUrl("https://example.com/file.ms-i"));
@@ -146,6 +153,36 @@ int main()
     ExpectFalse("zip is not text", LooksLikeText(zip));
     ExpectFalse("compound is not text", LooksLikeText(compound));
     ExpectFalse("empty is not text", LooksLikeText(std::span<const std::byte>{}));
+
+    ExpectTrue("non-ASCII UTF-8 text", LooksLikeText(Bytes("install \xC3\xA9 \xE2\x82\xAC \xF0\x9F\x8C\x8D")));
+    ExpectFalse("UTF-8 invalid continuation", LooksLikeText(Bytes({0xE2, 0x82, 'A'}), true));
+    ExpectFalse("UTF-8 overlong sequence", LooksLikeText(Bytes({0xC0, 0xAF})));
+    ExpectFalse("UTF-8 surrogate", LooksLikeText(Bytes({0xED, 0xA0, 0x80})));
+    ExpectFalse("UTF-8 invalid code point", LooksLikeText(Bytes({0xF4, 0x90, 0x80, 0x80})));
+    ExpectFalse("UTF-8 incomplete file", LooksLikeText(Bytes({0xE2, 0x82})));
+    ExpectTrue("UTF-8 partial probe", LooksLikeText(Bytes({0xE2, 0x82}), true));
+    ExpectTrue("command script text", LooksLikeScriptText(Bytes("  @echo off\r\nexit /b 0")));
+    ExpectFalse("HTML is not script text", LooksLikeScriptText(bomHtml));
+    ExpectFalse("JSON is not script text", LooksLikeScriptText(json));
+    ExpectFalse("UTF-16 markup is not script text", LooksLikeScriptText(utf16));
+
+    ExpectTrue("batch extension", IsShellScriptExtension(L".BAT"));
+    ExpectTrue("command extension", IsShellScriptExtension(L".cmd"));
+    ExpectTrue("script extension", IsShellScriptExtension(L".VbS"));
+    ExpectFalse("shell editor association is not a script runner", IsShellScriptExtension(L".ps1"));
+    ExpectFalse("document extension is not executable", IsShellScriptExtension(L".txt"));
+    ExpectFalse("extension required for shell fallback", IsShellScriptExtension(L""));
+
+    ExpectEq("explicit ZIP root marker", NormalizeArchivePath("."), "");
+    ExpectEq("relative ZIP path", NormalizeArchivePath("./assets/data.txt"), "assets/data.txt");
+    ExpectEq("normalize ZIP separators", NormalizeArchivePath("assets\\data.txt"), "assets/data.txt");
+    ExpectEq("ZIP directory marker", NormalizeArchivePath("assets\\"), "assets");
+    ExpectNone("empty ZIP entry", NormalizeArchivePath(""));
+    ExpectNone("ZIP path must be relative", NormalizeArchivePath("/assets/data.txt"));
+    ExpectNone("ZIP path must use ordinary components", NormalizeArchivePath("assets/../data.txt"));
+    ExpectNone("ZIP path must not use a device name", NormalizeArchivePath("assets/NUL.txt"));
+    ExpectNone("ZIP path must not use a stream", NormalizeArchivePath("assets/data.txt:metadata"));
+    ExpectNone("ZIP name must not alias trailing spaces", NormalizeArchivePath("assets/data.txt "));
 
     if (g_failed != 0)
     {

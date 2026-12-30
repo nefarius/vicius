@@ -2,203 +2,68 @@
 #include "Util.h"
 #include "InstanceConfig.hpp"
 #include "NAuthenticode.h"
+#include "Raii.h"
 
-// ============================================================================
-// Helpers
-// ============================================================================
+#include <array>
+#include <limits>
+#include <string_view>
+#include <sddl.h>
 
 namespace
 {
-    /**
-     * \brief Hash a file with MD5 and return the hex digest.
-     * \return Hex digest on success; empty string on I/O failure or if stopToken is signalled.
-     */
-    std::string HashFileMD5(const std::string& filePath, const std::stop_token& stopToken)
+    bool HasPin(const std::optional<std::string>& pin)
     {
-        MD5 alg;
-        std::ifstream file(filePath, std::ios::binary);
-        if (!file.is_open()) return {};
-
-        constexpr std::size_t chunkSize = 4 * 1024;
-        std::vector<char> buf(chunkSize);
-        while (!file.eof())
-        {
-            if (stopToken.stop_requested()) return {};
-            file.read(buf.data(), buf.size());
-            const std::streamsize n = file.gcount();
-            if (n > 0) alg.add(buf.data(), n);
-        }
-        return alg.getHash();
+        return pin && !pin->empty();
     }
 
-    std::string HashFileSHA1(const std::string& filePath, const std::stop_token& stopToken)
+    bool HasAnyPin(const models::SignatureConfig& pins)
     {
-        SHA1 alg;
-        std::ifstream file(filePath, std::ios::binary);
-        if (!file.is_open()) return {};
-
-        constexpr std::size_t chunkSize = 4 * 1024;
-        std::vector<char> buf(chunkSize);
-        while (!file.eof())
-        {
-            if (stopToken.stop_requested()) return {};
-            file.read(buf.data(), buf.size());
-            const std::streamsize n = file.gcount();
-            if (n > 0) alg.add(buf.data(), n);
-        }
-        return alg.getHash();
+        return HasPin(pins.subjectName) || HasPin(pins.issuerName) || HasPin(pins.serialNumber) ||
+               HasPin(pins.thumbprintSha1) || HasPin(pins.thumbprintSha256);
     }
 
-    std::string HashFileSHA256(const std::string& filePath, const std::stop_token& stopToken)
+    std::wstring Utf8ToWide(const std::string_view text)
     {
-        SHA256 alg;
-        std::ifstream file(filePath, std::ios::binary);
-        if (!file.is_open()) return {};
-
-        constexpr std::size_t chunkSize = 4 * 1024;
-        std::vector<char> buf(chunkSize);
-        while (!file.eof())
-        {
-            if (stopToken.stop_requested()) return {};
-            file.read(buf.data(), buf.size());
-            const std::streamsize n = file.gcount();
-            if (n > 0) alg.add(buf.data(), n);
-        }
-        return alg.getHash();
+        if (text.empty() || text.size() > (std::numeric_limits<int>::max)())
+            return {};
+        const auto size = static_cast<int>(text.size());
+        const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), size, nullptr, 0);
+        if (!length)
+            return {};
+        std::wstring wide(length, L'\0');
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), size, wide.data(), length) != length)
+            return {};
+        return wide;
     }
 
-    /**
-     * \brief Convert a LPCWSTR (may be nullptr) to a UTF-8 std::string for comparison.
-     *        Works for both LPWSTR and LPTSTR (which = LPWSTR when CharacterSet=Unicode).
-     */
-    std::string WstrToUtf8(LPCWSTR p)
+    bool CertificateNamesMatch(const std::wstring_view first, const std::wstring_view second)
     {
-        if (!p) return {};
-        const int len = WideCharToMultiByte(CP_UTF8, 0, p, -1, nullptr, 0, nullptr, nullptr);
-        if (len <= 0) return {};
-        std::string result(len - 1, '\0');
-        WideCharToMultiByte(CP_UTF8, 0, p, -1, result.data(), len, nullptr, nullptr);
-        return result;
+        constexpr auto maxLength = static_cast<std::size_t>((std::numeric_limits<int>::max)());
+        return !first.empty() && !second.empty() && first.size() <= maxLength && second.size() <= maxLength &&
+               CompareStringOrdinal(first.data(), static_cast<int>(first.size()),
+                                    second.data(), static_cast<int>(second.size()), TRUE) == CSTR_EQUAL;
     }
 
-    /**
-     * \brief Match a pin value (optional) against an actual cert field.
-     *        If the pin is absent, the field is considered a match (not pinned).
-     */
-    bool PinMatches(const std::optional<std::string>& pin, const std::string& actual)
+    bool NamePinMatches(const std::optional<std::string>& pin, const std::wstring& actual)
     {
-        if (!pin.has_value()) return true;           // not pinned, always OK
-        if (pin.value().empty()) return true;         // empty pin treated as not set
-        return util::icompare(pin.value(), actual);   // case-insensitive compare
+        return !HasPin(pin) || CertificateNamesMatch(Utf8ToWide(*pin), actual);
     }
 
-    /**
-     * \brief Compute the SHA-1 thumbprint of a certificate context and return hex string.
-     */
-    std::string CertThumbprintSha1(PCCERT_CONTEXT ctx)
+    bool HexPinMatches(const std::optional<std::string>& pin, const std::string& actual)
     {
-        if (!ctx) return {};
-        BYTE hash[20] = {};
-        DWORD hashLen = sizeof(hash);
-        if (!CertGetCertificateContextProperty(ctx, CERT_SHA1_HASH_PROP_ID, hash, &hashLen)) return {};
-
-        std::string result;
-        result.reserve(hashLen * 2);
-        for (DWORD i = 0; i < hashLen; ++i)
-        {
-            char buf[3];
-            std::snprintf(buf, sizeof(buf), "%02x", hash[i]);
-            result += buf;
-        }
-        return result;
+        return !HasPin(pin) || util::icompare(*pin, actual);
     }
 
-    /**
-     * \brief Compute the SHA-256 thumbprint of a certificate context and return hex string.
-     */
-    std::string CertThumbprintSha256(PCCERT_CONTEXT ctx)
+    auto VerificationFailure(std::string message, int exitCode = NV_E_SIGNATURE_INVALID)
     {
-        if (!ctx) return {};
-        BYTE hash[32] = {};
-        DWORD hashLen = sizeof(hash);
-        if (!CertGetCertificateContextProperty(ctx, CERT_SHA256_HASH_PROP_ID, hash, &hashLen)) return {};
-
-        std::string result;
-        result.reserve(hashLen * 2);
-        for (DWORD i = 0; i < hashLen; ++i)
-        {
-            char buf[3];
-            std::snprintf(buf, sizeof(buf), "%02x", hash[i]);
-            result += buf;
-        }
-        return result;
+        return std::unexpected(models::UpdaterFailure{exitCode, std::move(message)});
     }
+}
 
-    /**
-     * \brief Look up the leaf signing certificate from the given file and invoke a callback.
-     *        Returns false if the file is not signed or the cert can't be located.
-     */
-    bool WithSigningCert(const std::filesystem::path& filePath,
-                         const std::function<void(PCCERT_CONTEXT)>& callback)
-    {
-        HCERTSTORE hStore = nullptr;
-        HCRYPTMSG hMsg = nullptr;
-        DWORD dwEncoding = 0, dwContentType = 0, dwFormatType = 0;
-
-        const auto wPath = filePath.wstring();
-        const BOOL ok = CryptQueryObject(
-            CERT_QUERY_OBJECT_FILE,
-            wPath.c_str(),
-            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-            CERT_QUERY_FORMAT_FLAG_BINARY,
-            0,
-            &dwEncoding, &dwContentType, &dwFormatType,
-            &hStore, &hMsg, nullptr
-        );
-
-        if (!ok) return false;
-
-        auto cleanupScope = sg::make_scope_guard([&]
-        {
-            if (hMsg) CryptMsgClose(hMsg);
-            if (hStore) CertCloseStore(hStore, 0);
-        });
-
-        DWORD dwSignerInfo = 0;
-        if (!CryptMsgGetParam(hMsg, CMSG_SIGNER_INFO_PARAM, 0, nullptr, &dwSignerInfo) || dwSignerInfo == 0)
-            return false;
-
-        std::vector<BYTE> signerBuf(dwSignerInfo);
-        if (!CryptMsgGetParam(hMsg, CMSG_SIGNER_INFO_PARAM, 0, signerBuf.data(), &dwSignerInfo))
-            return false;
-
-        const auto* pSignerInfo = reinterpret_cast<PCMSG_SIGNER_INFO>(signerBuf.data());
-
-        CERT_INFO ci = {};
-        ci.Issuer = pSignerInfo->Issuer;
-        ci.SerialNumber = pSignerInfo->SerialNumber;
-
-        PCCERT_CONTEXT pCertCtx = CertFindCertificateInStore(
-            hStore, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
-            CERT_FIND_SUBJECT_CERT, &ci, nullptr);
-
-        if (!pCertCtx) return false;
-
-        auto certScope = sg::make_scope_guard([pCertCtx] { CertFreeCertificateContext(pCertCtx); });
-        callback(pCertCtx);
-        return true;
-    }
-
-} // namespace
-
-// ============================================================================
-// Async wrapper (mirrors InvokeSetupAsync / GetSetupStatus / ResetSetupState)
-// ============================================================================
-
-std::expected<void, std::string> models::InstanceConfig::VerifyReleaseIntegrityAsync()
+std::expected<void, models::UpdaterFailure> models::InstanceConfig::VerifyReleaseIntegrityAsync()
 {
     if (verifyTask.has_value())
-        return std::unexpected("Verification already in progress");
+        return VerificationFailure("Verification already in progress");
 
     try
     {
@@ -210,7 +75,7 @@ std::expected<void, std::string> models::InstanceConfig::VerifyReleaseIntegrityA
     catch (const std::system_error& e)
     {
         verifyStopSource.reset();
-        return std::unexpected(std::format("Failed to start verification thread: {}", e.what()));
+        return VerificationFailure(std::format("Failed to start verification thread: {}", e.what()));
     }
 
     return {};
@@ -222,28 +87,24 @@ std::optional<models::InstanceConfig::VerifyStatus> models::InstanceConfig::GetV
         return std::nullopt;
 
     const std::future_status futureStatus = verifyTask->wait_for(std::chrono::seconds(0));
-
     VerifyStatus status{};
     status.isVerifying = futureStatus == std::future_status::timeout;
     status.hasFinished = futureStatus == std::future_status::ready;
 
     if (status.hasFinished)
     {
-        // VerifyReleaseIntegrity reports failures via std::expected; guard against any
-        // exception that escaped it anyway so a polling call on the render thread can never
-        // propagate one out (that would unwind through the ImGui/DirectX frame and crash
-        // the app).
+        // Guard against exceptions escaping the background task into the render loop.
         try
         {
             status.result = verifyTask->get();
         }
         catch (const std::exception& e)
         {
-            status.result = std::unexpected(std::format("Verification task failed with an exception: {}", e.what()));
+            status.result = VerificationFailure(std::format("Verification task failed with an exception: {}", e.what()));
         }
         catch (...)
         {
-            status.result = std::unexpected("Verification task failed with an unknown exception");
+            status.result = VerificationFailure("Verification task failed with an unknown exception");
         }
     }
 
@@ -255,16 +116,12 @@ void models::InstanceConfig::ResetVerifyState()
     if (!verifyTask.has_value())
         return;
 
-    // Only destroy the shared_future if the task has already completed; dropping a
-    // not-yet-ready shared_future that was created via std::async will block the
-    // calling thread (the render thread) until the background work finishes.
+    // Dropping a not-yet-ready shared_future launched with std::async can block the caller.
     if (verifyTask->wait_for(std::chrono::seconds(0)) == std::future_status::ready)
     {
         verifyTask.reset();
         verifyStopSource.reset();
     }
-    // Still running: leave it.  VerifyReleaseIntegrityAsync guards against re-launch,
-    // and GetVerifyStatus will eventually report completion on a later frame.
 }
 
 void models::InstanceConfig::WaitForVerifyToFinish()
@@ -272,519 +129,370 @@ void models::InstanceConfig::WaitForVerifyToFinish()
     if (!verifyTask.has_value())
         return;
 
-    // Request cancel before waiting so a long hash does not pin shutdown; the task
-    // observes verifyStopSource at safe points between chunks.
     if (verifyStopSource.has_value())
         verifyStopSource->request_stop();
 
     verifyTask->wait();
 }
 
-// ============================================================================
-// Layer 1: Setup Checksum Verification
-// ============================================================================
-
-std::expected<void, std::string> models::InstanceConfig::VerifyReleaseIntegrity(std::stop_token stopToken)
+std::expected<void, models::UpdaterFailure> models::InstanceConfig::VerifyReleaseIntegrity(std::stop_token stopToken)
 {
     const auto& release = GetSelectedRelease();
     const auto tempFile = GetLocalReleaseTempFilePath(GetSelectedReleaseId());
+    if (stopToken.stop_requested())
+        return VerificationFailure("Verification cancelled");
 
-    spdlog::debug("VerifyReleaseIntegrity: verifying {}", tempFile.string());
-
-    //
-    // --- Checksum layer ---
-    //
-    if (release.checksum.has_value())
+    if (release.checksum)
     {
-        const auto& hashCfg = release.checksum.value();
-
-        if (!std::filesystem::exists(tempFile))
-        {
-            spdlog::error("Checksum verification: downloaded file not found at {}", tempFile.string());
-            return std::unexpected("Downloaded file not found for checksum verification");
-        }
-
-        if (stopToken.stop_requested())
-            return std::unexpected("Verification cancelled");
-
-        std::string computed;
-        switch (hashCfg.checksumAlg)
-        {
-            case ChecksumAlgorithm::MD5:
-                spdlog::debug("Checksum verification: hashing with MD5");
-                computed = HashFileMD5(tempFile.string(), stopToken);
-                break;
-            case ChecksumAlgorithm::SHA1:
-                spdlog::debug("Checksum verification: hashing with SHA1");
-                computed = HashFileSHA1(tempFile.string(), stopToken);
-                break;
-            case ChecksumAlgorithm::SHA256:
-                spdlog::debug("Checksum verification: hashing with SHA256");
-                computed = HashFileSHA256(tempFile.string(), stopToken);
-                break;
-            case ChecksumAlgorithm::Invalid:
-                spdlog::error("Checksum verification: invalid algorithm specified in manifest");
-                return std::unexpected("Invalid checksum algorithm specified in manifest");
-        }
-
-        if (computed.empty())
-        {
-            if (stopToken.stop_requested())
-            {
-                spdlog::info("Checksum verification cancelled");
-                return std::unexpected("Verification cancelled");
-            }
-            spdlog::error("Checksum verification: failed to hash file {}", tempFile.string());
-            return std::unexpected("Failed to compute file checksum");
-        }
-
-        spdlog::debug("Checksum verification: computed={}, expected={}", computed, hashCfg.checksum);
-
-        if (!util::icompare(computed, hashCfg.checksum))
-        {
-            spdlog::error("Checksum verification FAILED: computed {} does not match expected {}",
-                          computed, hashCfg.checksum);
-            return std::unexpected(std::format("Checksum mismatch: expected {}, got {}", hashCfg.checksum, computed));
-        }
-
+        const auto& hash = *release.checksum;
+        if (strictVerification && hash.checksumAlg != ChecksumAlgorithm::SHA256)
+            return VerificationFailure("Strict verification requires a SHA-256 checksum");
+        const auto computed = crypto::HashFile(tempFile, hash.checksumAlg, stopToken);
+        if (!computed)
+            return VerificationFailure(computed.error());
+        if (!util::icompare(*computed, hash.checksum))
+            return VerificationFailure(std::format("Checksum mismatch: expected {}, got {}", hash.checksum, *computed),
+                                       NV_E_CHECKSUM_MISMATCH);
         spdlog::info("Checksum verification passed");
+    }
+    else if (strictVerification)
+    {
+        return VerificationFailure("No checksum provided by the update server and strict verification is enabled");
     }
     else
     {
-        if (strictVerification)
-        {
-            spdlog::error("Checksum verification: no checksum in manifest and strict mode is active");
-            return std::unexpected("No checksum provided by the update server and strict verification is enabled");
-        }
         spdlog::warn("Checksum verification: no checksum provided, skipping (relaxed mode)");
     }
 
     if (stopToken.stop_requested())
-        return std::unexpected("Verification cancelled");
+        return VerificationFailure("Verification cancelled");
 
-    //
-    // --- Authenticode / publisher pin layer ---
-    //
-    const auto verificationMode = merged.signatureVerificationMode;
-
-    if (verificationMode == SignatureVerificationMode::Disabled)
+    if (!strictVerification && merged.signatureVerificationMode == SignatureVerificationMode::Disabled)
     {
         spdlog::info("Authenticode verification is disabled by configuration");
         return {};
     }
 
-    // Resolve effective policy and strategy (release-level overrides global)
-    const auto effectivePolicy = release.signaturePolicy.value_or(merged.signaturePolicy);
-    const auto effectiveStrategy = release.signatureStrategy.value_or(merged.signatureStrategy);
-
-    // Release-level signature config takes precedence (implies FromConfiguration)
-    const auto& effectiveSigConfig = release.signature.has_value()
-                                         ? release.signature
-                                         : merged.signatureConfig;
-
-    const auto sigResult = VerifySetupSignature(tempFile, effectiveSigConfig, effectivePolicy, effectiveStrategy);
-
-    if (!sigResult)
-    {
-        // If the file is unsigned and we are in WhenPresent mode, accept it
-        if (verificationMode == SignatureVerificationMode::WhenPresent &&
-            sigResult.error().find("not signed") != std::string::npos)
-        {
-            spdlog::warn("Authenticode verification: file is unsigned, accepting (WhenPresent mode)");
-            return {};
-        }
-        return std::unexpected(sigResult.error());
-    }
-
-    return {};
+    // Web strips per-release overrides from unverified manifests before storing
+    // them. Also enforce build-time trust, local authority and CLI strict mode here.
+    bool allowReleaseOverrides = false;
+#if defined(NV_MANIFEST_PUBLIC_KEY)
+    allowReleaseOverrides = !strictVerification && authority != Authority::Local;
+#endif
+    const auto policy = strictVerification ? SignatureComparisonPolicy::Strict :
+        (allowReleaseOverrides ? release.signaturePolicy.value_or(merged.signaturePolicy) : merged.signaturePolicy);
+    const auto strategy = allowReleaseOverrides ?
+        release.signatureStrategy.value_or(merged.signatureStrategy) : merged.signatureStrategy;
+    const auto& pins = allowReleaseOverrides && release.signature ? release.signature : merged.signatureConfig;
+    return VerifySetupSignature(tempFile, pins, policy, strategy);
 }
 
-// ============================================================================
-// Layer 2 + 3: Authenticode Verification + Publisher Pinning
-// ============================================================================
-
-std::expected<void, std::string> models::InstanceConfig::VerifySetupSignature(
+std::expected<void, models::UpdaterFailure> models::InstanceConfig::VerifySetupSignature(
     const std::filesystem::path& filePath,
     const std::optional<models::SignatureConfig>& releaseSig,
     models::SignatureComparisonPolicy policy,
     models::SignatureVerificationStrategy strategy) const
 {
-    spdlog::debug("VerifySetupSignature: checking {}", filePath.string());
+    if (policy != SignatureComparisonPolicy::Relaxed && policy != SignatureComparisonPolicy::Strict)
+        return VerificationFailure("Invalid publisher signature comparison policy");
 
-    // Run WinVerifyTrust (chain validation + revocation, no lifetime-signing flag).
-    // NVerifyFileSignature takes LPCTSTR which is LPCWSTR when CharacterSet=Unicode.
-    NSIGINFO sigInfo = {};
-    const BOOL chainOk = NVerifyFileSignature(filePath.wstring().c_str(), &sigInfo);
+    const bool hasPins = releaseSig && HasAnyPin(*releaseSig);
+    if (policy == SignatureComparisonPolicy::Strict && releaseSig && !hasPins)
+        return VerificationFailure("Strict verification requires a non-empty configured publisher pin");
 
-    auto cleanupScope = sg::make_scope_guard([&sigInfo] { NCertFreeSigInfo(&sigInfo); });
-
-    if (!chainOk)
+    const auto certificate = crypto::VerifyAuthenticode(filePath);
+    if (!certificate)
     {
-        // Treat "no Authenticode signature could possibly apply" the same as an
-        // explicitly unsigned file so WhenPresent mode accepts it (and Required
-        // mode still rejects it via the unsigned-error path in the caller):
-        //   TRUST_E_NOSIGNATURE          - a signable file that carries no signature
-        //   TRUST_E_SUBJECT_FORM_UNKNOWN - non-PE payload (e.g. a .zip archive)
-        // Any other status (e.g. TRUST_E_PROVIDER_UNKNOWN, where verification
-        // could not even be performed) falls through to the generic failure path
-        // below rather than being silently accepted as "unsigned".
-        if (sigInfo.lValidationResult == TRUST_E_NOSIGNATURE ||
-            sigInfo.lValidationResult == TRUST_E_SUBJECT_FORM_UNKNOWN)
+        if (crypto::IsUnsignedAuthenticodeStatus(certificate.error()))
         {
-            spdlog::warn("VerifySetupSignature: file is not signed ({:#x}): {}",
-                         static_cast<unsigned long>(sigInfo.lValidationResult), filePath.string());
-            return std::unexpected(std::string("File is not signed"));
-        }
-
-        const LONG result = sigInfo.lValidationResult;
-        spdlog::error("VerifySetupSignature: WinVerifyTrust failed with {:#x} for {}", result, filePath.string());
-        return std::unexpected(std::format("Authenticode chain validation failed ({:#x})", static_cast<unsigned long>(result)));
-    }
-
-    spdlog::info("VerifySetupSignature: Authenticode chain valid for {}", filePath.string());
-
-    // Relaxed with no configuration = chain valid is enough
-    if (policy == SignatureComparisonPolicy::Relaxed && !releaseSig.has_value() &&
-        strategy == SignatureVerificationStrategy::FromUpdaterBinary && !isUpdaterSigned)
-    {
-        spdlog::info("VerifySetupSignature: relaxed mode, no pin configured - accepting");
-        return {};
-    }
-
-    // Extract cert info from the downloaded file for pinning
-    crypto::SIGNATURE_INFORMATION fileInfo = {};
-    const bool extracted = crypto::ExtractSignatureInformation(filePath.wstring().c_str(), &fileInfo);
-
-    auto certCleanup = sg::make_scope_guard([&fileInfo]
-    {
-        crypto::FreeSignatureInformation(&fileInfo);
-    });
-
-    if (!extracted)
-    {
-        // Can't extract but chain was valid - only fail in Strict mode
-        if (policy == SignatureComparisonPolicy::Strict)
-        {
-            spdlog::error("VerifySetupSignature: could not extract cert info for pinning in strict mode");
-            return std::unexpected("Could not extract certificate information for publisher pin verification");
-        }
-        spdlog::warn("VerifySetupSignature: could not extract cert info, relaxed mode - accepting");
-        return {};
-    }
-
-    const std::string fileSubject  = WstrToUtf8(fileInfo.SubjectName);
-    const std::string fileIssuer   = WstrToUtf8(fileInfo.IssuerName);
-    const std::string fileSerial   = WstrToUtf8(fileInfo.SerialNumber);
-
-    spdlog::debug("VerifySetupSignature: file subject='{}' issuer='{}' serial='{}'",
-                  fileSubject, fileIssuer, fileSerial);
-
-    // Determine the effective pin source
-    const bool useFromConfig = releaseSig.has_value() ||
-                               strategy == SignatureVerificationStrategy::FromConfiguration;
-
-    if (useFromConfig && releaseSig.has_value())
-    {
-        // FromConfiguration: compare against explicit cert pin from (signed) manifest
-        const auto& pin = releaseSig.value();
-
-        // Build thumbprints on demand for comparison
-        std::string fileSha1, fileSha256;
-        if (pin.thumbprintSha1.has_value() || pin.thumbprintSha256.has_value())
-        {
-            WithSigningCert(filePath, [&](PCCERT_CONTEXT ctx)
+            if (!strictVerification && merged.signatureVerificationMode == SignatureVerificationMode::WhenPresent)
             {
-                if (pin.thumbprintSha1.has_value()) fileSha1 = CertThumbprintSha1(ctx);
-                if (pin.thumbprintSha256.has_value()) fileSha256 = CertThumbprintSha256(ctx);
-            });
+                spdlog::warn("Authenticode verification: file is unsigned, accepting (WhenPresent mode)");
+                return {};
+            }
+            return VerificationFailure("File is not signed");
         }
+        return VerificationFailure(std::format("Authenticode chain validation failed ({:#x})",
+                                               static_cast<unsigned long>(certificate.error())));
+    }
 
-        const bool pinMatch = PinMatches(pin.subjectName,     fileSubject)
-                           && PinMatches(pin.issuerName,      fileIssuer)
-                           && PinMatches(pin.serialNumber,    fileSerial)
-                           && PinMatches(pin.thumbprintSha1,  fileSha1)
-                           && PinMatches(pin.thumbprintSha256, fileSha256);
-
-        if (!pinMatch)
-        {
-            spdlog::error("VerifySetupSignature: publisher pin mismatch (FromConfiguration)");
-            spdlog::debug("  file  subject='{}' issuer='{}' serial='{}' sha1='{}' sha256='{}'",
-                          fileSubject, fileIssuer, fileSerial, fileSha1, fileSha256);
-            spdlog::debug("  pin   subject='{}' issuer='{}' serial='{}' sha1='{}' sha256='{}'",
-                          pin.subjectName.value_or("<any>"),
-                          pin.issuerName.value_or("<any>"),
-                          pin.serialNumber.value_or("<any>"),
-                          pin.thumbprintSha1.value_or("<any>"),
-                          pin.thumbprintSha256.value_or("<any>"));
-            return std::unexpected("Publisher certificate does not match the configured pin");
-        }
-
-        spdlog::info("VerifySetupSignature: publisher pin matched (FromConfiguration)");
+    if (!releaseSig && strategy == SignatureVerificationStrategy::FromUpdaterBinary &&
+        isUpdaterSigned && !appCertInfo.SubjectName.empty())
+    {
+        const auto info = crypto::ExtractSignatureInformation(certificate->get());
+        if (!info)
+            return VerificationFailure(info.error());
+        if (!CertificateNamesMatch(appCertInfo.SubjectName, info->SubjectName))
+            return VerificationFailure("Setup publisher does not match updater publisher", NV_E_PUBLISHER_MISMATCH);
+        spdlog::info("Authenticode chain valid and publisher matches updater");
         return {};
     }
 
-    if (strategy == SignatureVerificationStrategy::FromUpdaterBinary && isUpdaterSigned)
+    if (!hasPins)
     {
-        // FromUpdaterBinary: compare subjectName ONLY (stable across cert renewals).
-        // Use the extended cert info (appCertInfo.SubjectName) rather than the WinTrust
-        // publisher string (appSigInfo.lpszPublisher) for a consistent field.
-        const std::string updaterSubject = WstrToUtf8(appCertInfo.SubjectName);
-
-        spdlog::debug("VerifySetupSignature: FromUpdaterBinary: updater subject='{}' file subject='{}'",
-                      updaterSubject, fileSubject);
-
-        if (!util::icompare(updaterSubject, fileSubject))
-        {
-            spdlog::error("VerifySetupSignature: publisher mismatch (FromUpdaterBinary): "
-                          "updater='{}' setup='{}'", updaterSubject, fileSubject);
-            return std::unexpected(std::format(
-                "Setup publisher ('{}') does not match updater publisher ('{}').",
-                fileSubject, updaterSubject));
-        }
-
-        spdlog::info("VerifySetupSignature: publisher matched (FromUpdaterBinary, subjectName)");
+        if (policy == SignatureComparisonPolicy::Strict)
+            return VerificationFailure("Strict verification requires a publisher pin but none could be resolved "
+                                       "(check signatureStrategy / signatureConfig settings)");
+        spdlog::info("Authenticode chain valid, no publisher pin configured (relaxed mode)");
         return {};
     }
 
-    // Reached here because the requested pin source could not be resolved:
-    //   - FromConfiguration was requested but no SignatureConfig is present, OR
-    //   - FromUpdaterBinary was requested but the updater binary itself is not signed.
-    // The Relaxed+FromUpdaterBinary+!isUpdaterSigned case was already accepted above (line 332-338).
-    // In Strict mode we must fail closed; accepting on chain-only would defeat the pin requirement.
-    if (policy == SignatureComparisonPolicy::Strict)
+    const auto& pins = *releaseSig;
+    if (HasPin(pins.subjectName) || HasPin(pins.issuerName) || HasPin(pins.serialNumber))
     {
-        spdlog::error("VerifySetupSignature: strict mode requires a resolvable publisher pin "
-                      "(strategy={}, isUpdaterSigned={}), but none is available - rejecting",
-                      magic_enum::enum_name(strategy), isUpdaterSigned);
-        return std::unexpected("Strict verification requires a publisher pin but none could be resolved "
-                               "(check signatureStrategy / signatureConfig settings)");
+        const auto info = crypto::ExtractSignatureInformation(certificate->get());
+        if (!info)
+            return VerificationFailure(info.error());
+        if (!NamePinMatches(pins.subjectName, info->SubjectName) ||
+            !NamePinMatches(pins.issuerName, info->IssuerName) ||
+            !HexPinMatches(pins.serialNumber, info->SerialNumber))
+            return VerificationFailure("Publisher certificate does not match the configured pin", NV_E_PUBLISHER_MISMATCH);
     }
 
-    spdlog::info("VerifySetupSignature: no publisher pin resolvable, accepting on chain validity (relaxed mode)");
+    for (const auto& [pin, property] : {
+             std::pair{&pins.thumbprintSha1, CERT_SHA1_HASH_PROP_ID},
+             std::pair{&pins.thumbprintSha256, CERT_SHA256_HASH_PROP_ID}})
+    {
+        if (!HasPin(*pin))
+            continue;
+        const auto actual = crypto::CertificateThumbprint(certificate->get(), property);
+        if (!actual)
+            return VerificationFailure(actual.error());
+        if (!HexPinMatches(*pin, *actual))
+            return VerificationFailure("Publisher certificate does not match the configured pin", NV_E_PUBLISHER_MISMATCH);
+    }
+
+    spdlog::info("Authenticode chain valid and publisher matches configured pin");
     return {};
 }
 
-// ============================================================================
-// Layer 4 (manifest): Ed25519 / minisign signature verification
-// ============================================================================
-
 #if defined(NV_MANIFEST_PUBLIC_KEY)
-
-/**
- * \brief Parse a minisign .minisig file and extract the raw Ed25519 signature bytes.
- *
- * The minisign .minisig format is:
- *   Line 0: comment ("untrusted comment: ...")
- *   Line 1: base64-encoded  "signature_algorithm (2 bytes) || key_id (8 bytes) || signature (64 bytes)"
- *   Line 2: trusted comment ("trusted comment: ...")
- *   Line 3: base64-encoded global signature (covers trusted comment + file signature)
- *
- * We only need line 1 to verify the file body.
- */
-static bool ParseMinisigFile(const std::string& minisigBody,
-                             std::string& outKeyId,
-                             std::vector<unsigned char>& outSig,
-                             bool& outPrehashed)
+namespace
 {
-    // Split into lines
-    std::vector<std::string> lines;
-    std::istringstream ss(minisigBody);
-    std::string line;
-    while (std::getline(ss, line))
+    constexpr std::size_t kKeyIdSize = 8;
+    constexpr std::size_t kPayloadOffset = 2 + kKeyIdSize;
+    constexpr std::string_view kTrustedCommentPrefix = "trusted comment: ";
+    constexpr std::string_view kUntrustedCommentPrefix = "untrusted comment: ";
+    constexpr auto kVersionValueName = L"ManifestVersion";
+
+    struct MinisignSignature
     {
-        // Strip CR
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.empty()) lines.push_back(line);
+        std::array<unsigned char, kPayloadOffset + crypto_sign_BYTES> packet;
+        std::array<unsigned char, crypto_sign_BYTES> globalSignature;
+        std::string_view trustedComment;
+    };
+
+    template <std::size_t Size>
+    bool DecodeMinisignBase64(const std::string_view input, std::array<unsigned char, Size>& output)
+    {
+        if (input.size() != sodium_base64_ENCODED_LEN(Size, sodium_base64_VARIANT_ORIGINAL) - 1)
+            return false;
+        std::size_t length = 0;
+        return sodium_base642bin(output.data(), output.size(), input.data(), input.size(), nullptr,
+                                &length, nullptr, sodium_base64_VARIANT_ORIGINAL) == 0 &&
+               length == output.size();
     }
 
-    if (lines.size() < 2) return false;
-
-    // Decode line 1 (base64)
-    const auto& b64 = lines[1];
-    const size_t decodedLen = b64.size(); // base64 text is always longer than its decoded form
-    std::vector<unsigned char> decoded(decodedLen);
-    size_t actualLen = 0;
-
-    if (sodium_base642bin(decoded.data(), decodedLen, b64.c_str(), b64.size(),
-                          nullptr, &actualLen, nullptr, sodium_base64_VARIANT_ORIGINAL) != 0)
+    std::expected<MinisignSignature, std::string> ParseMinisigFile(std::string_view sidecar)
     {
-        return false;
+        if (sidecar.find('\0') != std::string_view::npos)
+            return std::unexpected("Manifest signature file contains a NUL byte");
+
+        std::array<std::string_view, 4> lines;
+        for (std::size_t i = 0; i < lines.size(); ++i)
+        {
+            const auto newline = sidecar.find('\n');
+            if (newline == std::string_view::npos && i != lines.size() - 1)
+                return std::unexpected("Manifest signature file is missing required lines");
+            auto line = sidecar.substr(0, newline);
+            if (newline != std::string_view::npos && line.ends_with('\r'))
+                line.remove_suffix(1);
+            lines[i] = line;
+            sidecar.remove_prefix(newline == std::string_view::npos ? sidecar.size() : newline + 1);
+        }
+        if (!sidecar.empty() || !lines[0].starts_with(kUntrustedCommentPrefix) ||
+            !lines[2].starts_with(kTrustedCommentPrefix) || lines[2].find('\r') != std::string_view::npos)
+            return std::unexpected("Invalid manifest signature file layout");
+
+        MinisignSignature parsed;
+        if (!DecodeMinisignBase64(lines[1], parsed.packet) ||
+            !DecodeMinisignBase64(lines[3], parsed.globalSignature) ||
+            parsed.packet[0] != 'E' || (parsed.packet[1] != 'd' && parsed.packet[1] != 'D'))
+            return std::unexpected("Invalid minisign Ed25519 signature encoding");
+        parsed.trustedComment = lines[2].substr(kTrustedCommentPrefix.size());
+        return parsed;
     }
 
-    // Layout: 2 bytes algo + 8 bytes key id + 64 bytes Ed25519 sig = 74 bytes total
-    if (actualLen < 74) return false;
-
-    // First 2 bytes: algorithm tag.
-    //   "Ed" = legacy   : pure Ed25519 over the raw message
-    //   "ED" = prehashed : Ed25519 over BLAKE2b-512 of the message
-    // minisign has defaulted to the prehashed ("ED") format since 0.6, so we
-    // must accept both and verify accordingly (see VerifyManifestSignature).
-    if (decoded[0] != 'E') return false;
-    if (decoded[1] == 'd')      outPrehashed = false;
-    else if (decoded[1] == 'D') outPrehashed = true;
-    else                        return false;
-
-    // Bytes 2-9: key id (we store as hex string for logging)
-    std::string keyId;
-    keyId.reserve(16);
-    for (int i = 2; i < 10; ++i)
+    std::expected<std::wstring, std::string> CurrentUserSid()
     {
-        char buf[3];
-        std::snprintf(buf, sizeof(buf), "%02x", decoded[i]);
-        keyId += buf;
-    }
-    outKeyId = keyId;
-
-    // Bytes 10-73: Ed25519 signature
-    outSig.assign(decoded.begin() + 10, decoded.begin() + 10 + crypto_sign_BYTES);
-    return true;
-}
-
-/**
- * \brief Decode the base64 public key from the NV_MANIFEST_PUBLIC_KEY string.
- *        The key string is the second line of a minisign .pub file.
- *        Layout: 2 bytes algo + 8 bytes key id + 32 bytes public key = 42 bytes.
- */
-static bool ParseMinisignPublicKey(const char* pubKeyStr,
-                                   std::vector<unsigned char>& outPubKey)
-{
-    const size_t maxLen = strlen(pubKeyStr); // base64 text is always longer than its decoded form
-    std::vector<unsigned char> decoded(maxLen);
-    size_t actualLen = 0;
-
-    if (sodium_base642bin(decoded.data(), maxLen, pubKeyStr, strlen(pubKeyStr),
-                          nullptr, &actualLen, nullptr, sodium_base64_VARIANT_ORIGINAL) != 0)
-    {
-        return false;
+        HANDLE rawToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken))
+            return std::unexpected(std::format("OpenProcessToken failed ({})", GetLastError()));
+        const winapi::UniqueHandle token(rawToken);
+        DWORD length = 0;
+        if (GetTokenInformation(token.get(), TokenUser, nullptr, 0, &length) ||
+            GetLastError() != ERROR_INSUFFICIENT_BUFFER || length < sizeof(TOKEN_USER))
+            return std::unexpected("Could not determine size of user SID");
+        std::vector<BYTE> buffer(length);
+        if (!GetTokenInformation(token.get(), TokenUser, buffer.data(), length, &length))
+            return std::unexpected(std::format("GetTokenInformation failed ({})", GetLastError()));
+        LPWSTR sid = nullptr;
+        if (!ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(buffer.data())->User.Sid, &sid))
+            return std::unexpected(std::format("ConvertSidToStringSidW failed ({})", GetLastError()));
+        const auto freeSid = sg::make_scope_guard([sid] { LocalFree(sid); });
+        return std::wstring(sid);
     }
 
-    if (actualLen < 42) return false;                    // 2 + 8 + 32
-    if (decoded[0] != 'E' || decoded[1] != 'd') return false;
-
-    outPubKey.assign(decoded.begin() + 10, decoded.begin() + 10 + crypto_sign_PUBLICKEYBYTES);
-    return true;
+    std::expected<std::optional<uint64_t>, std::string> ReadManifestVersion(const winreg::RegKey& key)
+    {
+        const auto result = key.TryGetQwordValue(kVersionValueName);
+        if (result)
+            return std::optional<uint64_t>(result.GetValue());
+        if (result.Code() == ERROR_FILE_NOT_FOUND)
+            return std::nullopt;
+        return std::unexpected(std::format("Could not read manifest version from registry ({})", result.Code()));
+    }
 }
 
 std::expected<void, std::string> models::InstanceConfig::VerifyManifestSignature(
-    const std::string& manifestBody,
-    const std::string& minisigBody)
+    const std::string& manifestBody, const std::string& minisigBody)
 {
     if (sodium_init() < 0)
-    {
         return std::unexpected("Failed to initialize libsodium");
-    }
 
-    // Parse the .minisig sidecar
-    std::string keyId;
-    std::vector<unsigned char> sig;
-    bool prehashed = false;
-    if (!ParseMinisigFile(minisigBody, keyId, sig, prehashed))
-    {
-        return std::unexpected("Failed to parse manifest signature file (.minisig)");
-    }
+    std::array<unsigned char, kPayloadOffset + crypto_sign_PUBLICKEYBYTES> key;
+    if (!DecodeMinisignBase64(NV_MANIFEST_PUBLIC_KEY, key) || key[0] != 'E' || key[1] != 'd')
+        return std::unexpected("Invalid compiled-in manifest public key (NV_MANIFEST_PUBLIC_KEY)");
 
-    spdlog::debug("VerifyManifestSignature: key id from .minisig = {}", keyId);
+    const auto signature = ParseMinisigFile(minisigBody);
+    if (!signature)
+        return std::unexpected(signature.error());
+    if (sodium_memcmp(signature->packet.data() + 2, key.data() + 2, kKeyIdSize) != 0)
+        return std::unexpected("Manifest signature key ID does not match the compiled-in public key");
 
-    if (sig.size() != crypto_sign_BYTES)
+    const auto* publicKey = key.data() + kPayloadOffset;
+    const auto* fileSignature = signature->packet.data() + kPayloadOffset;
+    const auto* message = reinterpret_cast<const unsigned char*>(manifestBody.data());
+    auto messageLength = manifestBody.size();
+    std::array<unsigned char, crypto_generichash_BYTES_MAX> digest;
+    if (signature->packet[1] == 'D')
     {
-        return std::unexpected(std::format("Invalid signature length: expected {}, got {}",
-                                           crypto_sign_BYTES, sig.size()));
+        // Minisign ED signs a BLAKE2b-512 digest with ordinary Ed25519, not Ed25519ph.
+        if (crypto_generichash(digest.data(), digest.size(), message, messageLength, nullptr, 0) != 0)
+            return std::unexpected("Failed to hash update manifest for signature verification");
+        message = digest.data();
+        messageLength = digest.size();
     }
+    if (crypto_sign_verify_detached(fileSignature, message, messageLength, publicKey) != 0)
+        return std::unexpected("Manifest signature is invalid");
 
-    // Decode the compiled-in public key
-    std::vector<unsigned char> pubKey;
-    if (!ParseMinisignPublicKey(NV_MANIFEST_PUBLIC_KEY, pubKey))
-    {
-        return std::unexpected("Failed to decode the compiled-in manifest public key (NV_MANIFEST_PUBLIC_KEY)");
-    }
-
-    if (pubKey.size() != crypto_sign_PUBLICKEYBYTES)
-    {
-        return std::unexpected("Invalid compiled-in public key length");
-    }
-
-    // Verify the detached Ed25519 signature. In prehashed ("ED") mode the
-    // signature covers BLAKE2b-512 of the body (minisign's default), so we must
-    // hash the manifest first and verify over the 64-byte digest; in legacy
-    // ("Ed") mode the signature covers the raw body directly.
-    int result;
-    if (prehashed)
-    {
-        unsigned char digest[crypto_generichash_BYTES_MAX];
-        crypto_generichash(
-            digest, sizeof digest,
-            reinterpret_cast<const unsigned char*>(manifestBody.data()),
-            manifestBody.size(),
-            nullptr, 0
-        );
-        result = crypto_sign_verify_detached(sig.data(), digest, sizeof digest, pubKey.data());
-    }
-    else
-    {
-        result = crypto_sign_verify_detached(
-            sig.data(),
-            reinterpret_cast<const unsigned char*>(manifestBody.data()),
-            manifestBody.size(),
-            pubKey.data()
-        );
-    }
-
-    if (result != 0)
-    {
-        spdlog::error("VerifyManifestSignature: Ed25519 signature verification FAILED ({} mode)",
-                      prehashed ? "prehashed" : "legacy");
-        return std::unexpected("Manifest signature is invalid - the update manifest may have been tampered with");
-    }
+    // The global signature covers the 64-byte file signature followed by the
+    // exact trusted-comment bytes (excluding its line prefix and ending).
+    std::string signedComment(reinterpret_cast<const char*>(fileSignature), crypto_sign_BYTES);
+    signedComment.append(signature->trustedComment);
+    if (crypto_sign_verify_detached(signature->globalSignature.data(),
+                                   reinterpret_cast<const unsigned char*>(signedComment.data()),
+                                   signedComment.size(), publicKey) != 0)
+        return std::unexpected("Manifest trusted comment signature is invalid");
 
     spdlog::info("VerifyManifestSignature: manifest signature valid");
     return {};
 }
 
-bool models::InstanceConfig::CheckAndUpdateManifestVersion(const uint64_t signedVersion) const
+std::expected<void, models::UpdaterFailure> models::InstanceConfig::CheckAndUpdateManifestVersion(
+    const std::optional<uint64_t> signedVersion) const
 {
-    //
-    // Persist the highest manifest version seen in a volatile registry key.
-    // Key: HKCU\Software\<manufacturer>\<product>\Vicius\ManifestVersion
-    //
-    const auto subKey = std::format(L"Software\\{}\\{}\\Vicius",
-                                    ConvertAnsiToWide(manufacturer.empty() ? appFilename : manufacturer),
-                                    ConvertAnsiToWide(product.empty() ? appFilename : product));
+    const auto rollbackFailure = [](int exitCode = NV_E_SERVER_RESPONSE) {
+        return std::unexpected(UpdaterFailure{exitCode,
+            "Manifest downgrade protection rejected the update or could not access its rollback state."});
+    };
 
+    SHA256 channelHash;
+    channelHash.add(channel.data(), channel.size());
+    const auto scope = Utf8ToWide(GetStateIdentityHash() + "-" + channelHash.getHash());
+    const auto sid = CurrentUserSid();
+    if (!sid)
+    {
+        spdlog::error("Could not identify rollback state owner: {}", sid.error());
+        return rollbackFailure();
+    }
+
+    // Serialize the read/compare/write across processes, including across
+    // sessions sharing this HKCU hive, without coupling distinct users/channels.
+    const auto mutexName = std::format(L"Global\\ViciusManifestVersion-{}-{}", *sid, scope);
+    const winapi::UniqueHandle mutex(CreateMutexExW(nullptr, mutexName.c_str(), 0, SYNCHRONIZE | MUTEX_MODIFY_STATE));
+    if (!mutex)
+    {
+        spdlog::error("Could not open manifest rollback lock ({})", GetLastError());
+        return rollbackFailure();
+    }
+    const DWORD wait = WaitForSingleObject(mutex.get(), 5000);
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+    {
+        spdlog::error("Could not acquire manifest rollback lock (status {:#x})", wait);
+        return rollbackFailure();
+    }
+    const auto releaseMutex = sg::make_scope_guard([&mutex] { ReleaseMutex(mutex.get()); });
+
+    const auto subKey = std::format(
+        L"SOFTWARE\\Nefarius Software Solutions e.U.\\Vicius\\ManifestVersions\\v1\\{}", scope);
     winreg::RegKey key;
-    constexpr REGSAM flags = KEY_READ | KEY_WRITE;
-
-    if (const auto result = key.TryCreate(HKEY_CURRENT_USER, subKey, flags); !result)
+    if (const auto result = key.TryCreate(HKEY_CURRENT_USER, subKey, KEY_QUERY_VALUE | KEY_SET_VALUE); !result)
     {
-        spdlog::warn("CheckAndUpdateManifestVersion: could not open/create registry key ({})", result.Code());
-        return true; // non-fatal; don't block updates over a registry hiccup
+        spdlog::error("Could not open/create manifest rollback state ({})", result.Code());
+        return rollbackFailure();
     }
 
-    constexpr auto valueName = L"ManifestVersion";
-    uint64_t stored = 0;
-
-    if (const auto readResult = key.TryGetQwordValue(valueName); readResult)
+    const auto scopedVersion = ReadManifestVersion(key);
+    if (!scopedVersion)
     {
-        stored = readResult.GetValue();
+        spdlog::error("{}", scopedVersion.error());
+        return rollbackFailure();
     }
 
-    spdlog::debug("CheckAndUpdateManifestVersion: stored={} signed={}", stored, signedVersion);
-
-    if (signedVersion < stored)
+    auto stored = *scopedVersion;
+    if (!stored)
     {
-        spdlog::error("CheckAndUpdateManifestVersion: rollback detected! signed={} < stored={}",
-                      signedVersion, stored);
-        return false;
-    }
-
-    if (signedVersion > stored)
-    {
-        if (const auto writeResult = key.TrySetQwordValue(valueName, signedVersion); !writeResult)
+        // Older versions shared one high-water mark without recording a channel.
+        // Use it as the initial floor, then keep each channel independent.
+        const auto legacyKeyName = std::format(L"Software\\{}\\{}\\Vicius",
+            ConvertAnsiToWide(manufacturer.empty() ? appFilename : manufacturer),
+            ConvertAnsiToWide(product.empty() ? appFilename : product));
+        winreg::RegKey legacyKey;
+        if (const auto opened = legacyKey.TryOpen(HKEY_CURRENT_USER, legacyKeyName, KEY_QUERY_VALUE); opened)
         {
-            spdlog::warn("CheckAndUpdateManifestVersion: could not persist version ({})", writeResult.Code());
+            const auto legacyVersion = ReadManifestVersion(legacyKey);
+            if (!legacyVersion)
+            {
+                spdlog::error("{}", legacyVersion.error());
+                return rollbackFailure();
+            }
+            stored = *legacyVersion;
+        }
+        else if (opened.Code() != ERROR_FILE_NOT_FOUND)
+        {
+            spdlog::error("Could not open legacy manifest rollback state ({})", opened.Code());
+            return rollbackFailure();
         }
     }
 
-    return true;
-}
+    if (signedVersion.value_or(0) < stored.value_or(0))
+    {
+        if (signedVersion)
+            spdlog::error("Manifest rollback detected (signed version {} < stored {})", *signedVersion, *stored);
+        else
+            spdlog::error("Versioned manifest required (stored version {})", *stored);
+        return rollbackFailure(NV_E_MANIFEST_DOWNGRADE);
+    }
 
+    if (signedVersion && (!*scopedVersion || *signedVersion > **scopedVersion))
+    {
+        if (const auto write = key.TrySetQwordValue(kVersionValueName, *signedVersion); !write)
+        {
+            spdlog::error("Could not persist manifest version ({})", write.Code());
+            return rollbackFailure();
+        }
+    }
+    return {};
+}
 #endif // NV_MANIFEST_PUBLIC_KEY

@@ -6,10 +6,79 @@
 #pragma warning(default: 4244)
 #include "inipp.h"
 
+namespace
+{
+    bool IsLocalTemplatePath(std::string_view path)
+    {
+        const auto isSeparator = [](char ch) { return ch == '\\' || ch == '/'; };
+        if (path.find('\0') != std::string_view::npos)
+        {
+            return false;
+        }
+        if (path.size() < 2 || !isSeparator(path[0]) || !isSeparator(path[1]))
+        {
+            return true;
+        }
 
-std::string models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, const json& data) const
+        // Reject UNC and device paths, but keep extended-length drive paths.
+        return path.starts_with(R"(\\?\)") && path.size() >= 7 &&
+               ((path[4] >= 'a' && path[4] <= 'z') || (path[4] >= 'A' && path[4] <= 'Z')) &&
+               path[5] == ':' && path[6] == '\\';
+    }
+
+    std::optional<std::wstring> ReadEnvironmentVariable(const std::wstring& name)
+    {
+        SetLastError(ERROR_SUCCESS);
+        DWORD size = GetEnvironmentVariableW(name.c_str(), nullptr, 0);
+        if (size == 0)
+        {
+            return GetLastError() == ERROR_SUCCESS ? std::optional{std::wstring{}} : std::nullopt;
+        }
+
+        std::wstring value(size, L'\0');
+        for (;;)
+        {
+            SetLastError(ERROR_SUCCESS);
+            const DWORD written = GetEnvironmentVariableW(name.c_str(), value.data(), size);
+            if (written == 0 && GetLastError() != ERROR_SUCCESS)
+            {
+                return std::nullopt;
+            }
+            if (written < size)
+            {
+                value.resize(written);
+                return value;
+            }
+            size = written;
+            value.resize(size);
+        }
+    }
+
+    std::optional<std::wstring> ExpandEnvironmentString(const std::wstring& input)
+    {
+        std::wstring value;
+        DWORD size = ExpandEnvironmentStringsW(input.c_str(), nullptr, 0);
+        while (size != 0)
+        {
+            value.resize(size);
+            const DWORD written = ExpandEnvironmentStringsW(input.c_str(), value.data(), size);
+            if (written != 0 && written <= size)
+            {
+                value.resize(written - 1); // The count includes the terminator.
+                return value;
+            }
+            size = written;
+        }
+        return std::nullopt;
+    }
+}
+
+std::expected<std::string, std::string>
+models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, const json& data) const
+try
 {
     inja::Environment env;
+    env.set_search_included_templates_in_files(false);
 
     // provides reading environment variable, example: envar("PROGRAMDATA") -> C:\ProgramData
     env.add_callback(
@@ -23,17 +92,12 @@ std::string models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, c
 
           const auto envarName = args.at(0)->get<std::string>();
 
-          std::string envarValue(MAX_PATH, '\0');
-
-          if (!GetEnvironmentVariableA(envarName.c_str(), envarValue.data(), static_cast<DWORD>(envarValue.size())))
+          if (const auto value = ReadEnvironmentVariable(ConvertAnsiToWide(envarName)))
           {
-              // return fallback/default value on failure, if provided
-              return args.size() > 1 ? args.at(1)->get<std::string>() : std::string{};
+              return ConvertWideToANSI(*value);
           }
 
-          util::stripNulls(envarValue);
-
-          return envarValue;
+          return args.size() > 1 ? args.at(1)->get<std::string>() : std::string{};
       });
 
     // reads a registry value, mandatory params:
@@ -157,23 +221,19 @@ std::string models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, c
                              case REG_EXPAND_SZ:
                              {
                                  const auto ret = key.TryGetExpandStringValue(valueName);
-
                                  if (!ret.IsValid())
                                  {
                                      spdlog::error("Failed to access value {}", valueNameValue);
                                      return defaultRet;
                                  }
 
-                                 std::wstring expandedValue(SHRT_MAX, '\0');
-
-                                 if (ExpandEnvironmentStrings(ret.GetValue().c_str(), expandedValue.data(), SHRT_MAX))
+                                 if (const auto expanded = ExpandEnvironmentString(ret.GetValue()))
                                  {
-                                     util::stripNulls(expandedValue);
-                                     valStream << ConvertWideToANSI(expandedValue);
+                                     valStream << ConvertWideToANSI(*expanded);
                                  }
                                  else
                                  {
-                                     spdlog::warn("Failed to expand string {}", ConvertWideToANSI(ret.GetValue()));
+                                     spdlog::warn("Failed to expand registry value {}", valueNameValue);
                                      valStream << ConvertWideToANSI(ret.GetValue());
                                  }
 
@@ -256,6 +316,11 @@ std::string models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, c
                          }
 
                          const auto filePath = args.at(0)->get<std::string>();
+                         if (!IsLocalTemplatePath(filePath))
+                         {
+                             spdlog::warn("Rejected non-local INI template path");
+                             return defaultRet;
+                         }
                          const auto section = args.at(1)->get<std::string>();
                          const auto keyName = args.at(2)->get<std::string>();
 
@@ -318,6 +383,24 @@ std::string models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, c
           json j = json::object();
           j[ "count" ] = std::to_string(0);
           json results = json::array();
+          const auto regexFailure = [&j](const std::regex_error& error)
+          {
+              spdlog::error("productBy regex failed: {}", error.what());
+              j[ "error" ] = error.what();
+              return j;
+          };
+          std::regex productRegex;
+          try
+          {
+              productRegex.assign(expression, std::regex_constants::icase);
+          }
+          catch (const std::regex_error& error)
+          {
+              return regexFailure(error);
+          }
+
+          const auto targetValueName = ConvertAnsiToWide(targetValue);
+          util::toCamelCase(targetValue);
 
           winreg::RegKey key;
           REGSAM flags = KEY_READ;
@@ -344,10 +427,10 @@ std::string models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, c
           for (const auto& subKeyName : enumRet.GetValue())
           {
               // build full new path
-              const auto subKeyPath = std::format(R"({}\{})", ConvertWideToANSI(baseKey), ConvertWideToANSI(subKeyName));
+              const auto subKeyPath = std::format(LR"({}\{})", baseKey, subKeyName);
 
               winreg::RegKey subKey;
-              const winreg::RegResult subResult = subKey.TryOpen(HKEY_LOCAL_MACHINE, ConvertAnsiToWide(subKeyPath), flags);
+              const winreg::RegResult subResult = subKey.TryOpen(HKEY_LOCAL_MACHINE, subKeyPath, flags);
 
               if (subResult.Failed())
               {
@@ -355,7 +438,7 @@ std::string models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, c
               }
 
               // attempts to extract the value by name provided by the caller
-              const auto& value = subKey.TryGetStringValue(ConvertAnsiToWide(targetValue));
+              const auto& value = subKey.TryGetStringValue(targetValueName);
 
               if (!value.IsValid())
               {
@@ -363,14 +446,17 @@ std::string models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, c
               }
 
               // regex match to queried value
-              std::string displayName = ConvertWideToANSI(value.GetValue());
-              std::regex productRegex(expression, std::regex_constants::icase);
-              auto matchesBegin = std::sregex_iterator(displayName.begin(), displayName.end(), productRegex);
-              auto matchesEnd = std::sregex_iterator();
-
-              if (matchesBegin == matchesEnd)
+              const auto displayName = ConvertWideToANSI(value.GetValue());
+              try
               {
-                  continue;
+                  if (!std::regex_search(displayName, productRegex))
+                  {
+                      continue;
+                  }
+              }
+              catch (const std::regex_error& error)
+              {
+                  return regexFailure(error);
               }
 
               json entry = json::object();
@@ -429,8 +515,6 @@ std::string models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, c
                   entry[ "minorVersion" ] = std::to_string(ret.GetValue());
               }
 
-              util::toCamelCase(targetValue);
-
               // avoid duplicates
               if (!entry.contains(targetValue))
               {
@@ -468,7 +552,7 @@ std::string models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, c
                              const semver::version lhs = semver::version::parse(lhsValue);
                              const semver::version rhs = semver::version::parse(rhsValue);
 
-                             return lhs == rhs;
+                             return util::CompareVersions(lhs, rhs) == 0;
                          }
                          catch (const std::exception& ex)
                          {
@@ -541,6 +625,11 @@ std::string models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, c
                          try
                          {
                              const auto filePathValue = args.at(0)->get<std::string>();
+                             if (!IsLocalTemplatePath(filePathValue))
+                             {
+                                 spdlog::warn("Rejected non-local existence-check template path");
+                                 return false;
+                             }
                              spdlog::debug("filePathValue = {}", filePathValue);
                              const std::filesystem::path filePath{filePathValue};
 
@@ -554,24 +643,12 @@ std::string models::InstanceConfig::RenderInjaTemplate(const std::string& tpl, c
                          return false;
                      });
 
-    try
-    {
-        auto rendered = env.render(tpl, data);
+    auto rendered = env.render(tpl, data);
+    spdlog::debug("rendered = {}", rendered);
 
-        spdlog::debug("rendered = {}", rendered);
-
-        return rendered;
-    }
-    catch (const inja::ParserError& ex)
-    {
-        spdlog::error("Failed to render inja template, error {}", ex.what());
-
-        return std::string{};
-    }
-    catch (const std::exception& ex)
-    {
-        spdlog::error("Failed to render inja template, error {}", ex.what());
-
-        return std::string{};
-    }
+    return rendered;
+}
+catch (const std::exception& ex)
+{
+    return std::unexpected(std::format("Failed to render Inja template: {}", ex.what()));
 }

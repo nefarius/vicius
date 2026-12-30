@@ -61,7 +61,7 @@ namespace winapi
      */
     bool IsMsiExecErrorCode(DWORD errorCode);
 
-    BOOL VerifyEmbeddedSignature(LPCWSTR pwszSourceFile);
+    std::expected<void, std::string> OpenExternalUrl(std::string_view url);
 
     /**
      * \brief Attempts to retrieve the current users' temporary directory.
@@ -91,8 +91,6 @@ namespace winapi
      * \param hWnd Window handle.
      * \return DPI value.
      */
-    WORD GetWindowDPI(HWND hWnd);
-
     /**
      * \brief Gets the refresh rate of the monitor the given window is rendered on.
      * \param hWnd Window handle.

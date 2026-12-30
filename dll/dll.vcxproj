@@ -268,12 +268,28 @@
       <AdditionalDependencies>crypt32.lib;ws2_32.lib;iphlpapi.lib;bcrypt.lib;secur32.lib;$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
+  <!-- E2E-only; keep the HTTP-capable binary and incremental state out of the production resource directory. -->
+  <PropertyGroup Condition="'$(ViciusSelfUpdaterAllowLoopbackHttp)'=='true'">
+    <OutDir>$(SolutionDir)src\selfupdater\$(PlatformShortName)\e2e\</OutDir>
+    <IntDir>$(IntDir)e2e\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(ViciusSelfUpdaterAllowLoopbackHttp)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>NV_FLAGS_ALLOW_HTTP_DOWNLOAD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup>
+    <Link>
+      <AdditionalOptions>/DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <None Include="cpp.hint" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="dll.h" />
     <ClInclude Include="framework.h" />
+    <ClInclude Include="..\src\Raii.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="dll.cpp" />
@@ -284,6 +300,6 @@
   </ImportGroup>
   <Target Name="PostBuild" AfterTargets="PostBuildEvent">
     <!-- Resolve (or auto-install) UPX then pack the DLL; ARM64 gets a verbatim copy -->
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\ensure-upx.ps1&quot; -Pack -InputFile &quot;$(OutDir)selfupdater_orig.dll&quot; -OutputFile &quot;$(OutDir)selfupdater.dll&quot; -Platform &quot;$(Platform)&quot;" />
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\ensure-upx.ps1&quot; -Pack -InputFile &quot;$(TargetPath)&quot; -OutputFile &quot;$(OutDir)selfupdater.dll&quot; -Platform &quot;$(Platform)&quot;" />
   </Target>
 </Project>
