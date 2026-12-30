@@ -93,9 +93,13 @@ function Start-E2EServerProcess {
             try {
                 $response = Invoke-WebRequest -Uri $readyUrl -TimeoutSec 2
                 # Require the launched process to have bound the port; a stale server
-                # might also respond 200 to the schema probe.
-                if ($response.StatusCode -eq 200 -and
-                    (Select-String -LiteralPath $stdout -Pattern 'Now listening on: http://localhost:5200' -SimpleMatch -Quiet)) {
+                # might also respond 200. Serilog may colorize the URL separately.
+                $listening = $response.StatusCode -eq 200 -and (
+                    Select-String -LiteralPath $stdout -Pattern 'Now listening on:' -SimpleMatch |
+                        Where-Object { ($_.Line -replace '\x1b\[[0-9;]*m', '') -match 'Now listening on: http://localhost:5200\s*$' } |
+                        Select-Object -First 1
+                )
+                if ($listening) {
                     Write-Host "  Server is ready (PID $($job.Id))."
                     return $job
                 }
