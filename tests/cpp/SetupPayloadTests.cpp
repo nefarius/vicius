@@ -1,3 +1,4 @@
+#include "DownloadFilename.h"
 #include "PostponeWindow.h"
 #include "SetupPayload.h"
 #include "UpdateTrustPolicy.h"
@@ -198,6 +199,16 @@ int main()
                QuoteWindowsArgument(std::wstring_view(LR"(C:\Some Folder\)")) == LR"("C:\Some Folder\\")");
     ExpectTrue("slash before literal quote",
                QuoteWindowsArgument(std::string_view(R"(a\"b)")) == R"("a\\\"b")");
+
+    using downloadfilename::Candidate;
+    ExpectTrue("quoted attachment filename with semicolon",
+               Candidate(R"(attachment; FileName = "setup;preview.exe")") == "setup;preview.exe");
+    ExpectFalse("ambiguous attachment filename",
+                Candidate("attachment; filename=first.exe; filename=second.exe").has_value());
+    ExpectFalse("unterminated quoted filename", Candidate("attachment; filename=\"setup.exe").has_value());
+    ExpectFalse("attachment filename must be a basename", Candidate("attachment; filename=dir/setup.exe").has_value());
+    ExpectFalse("attachment filename cannot end in a Windows aliasing dot",
+                Candidate("attachment; filename=setup.exe.").has_value());
 
     constexpr auto now = postpone::WindowTicks * 2;
     ExpectTrue("postpone at current time", postpone::IsTimestampInPostponeWindow(now, now));

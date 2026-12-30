@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "DownloadFilename.h"
 #include "Http.h"
 #include "Util.h"
 #include "SetupPayload.h"
@@ -13,13 +14,6 @@
 namespace
 {
     namespace fs = std::filesystem;
-
-    std::string_view Trim(std::string_view value)
-    {
-        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
-        while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
-        return value;
-    }
 
     std::string_view Header(const web::HttpHeaders& headers, const char* name)
     {
@@ -72,19 +66,15 @@ namespace
                                     static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
     }
 
-    std::optional<fs::path> SanitizeAttachmentName(std::string_view name)
+    std::optional<fs::path> AttachmentName(std::string_view disposition)
     {
-        if (name.size() >= 2 && name.front() == '"' && name.back() == '"')
-            name = name.substr(1, name.size() - 2);
-        if (name.empty() || name.size() > 1020 || name.back() == '.' || name.back() == ' ' ||
-            std::ranges::any_of(name, [](unsigned char ch) {
-                return ch < ' ' || ch == 0x7f || std::string_view("/\\:<>\"|?*").find(ch) != std::string_view::npos;
-            }))
+        const auto candidate = downloadfilename::Candidate(disposition);
+        if (!candidate)
             return std::nullopt;
 
         wchar_t wideName[255];
-        const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(),
-                                                static_cast<int>(name.size()), wideName, 255);
+        const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, candidate->data(),
+                                                static_cast<int>(candidate->size()), wideName, 255);
         if (length <= 0) return std::nullopt;
         const std::wstring_view filename(wideName, length);
         if (std::ranges::any_of(filename, [](wchar_t ch) { return ch >= 0x80 && ch <= 0x9f; }))
@@ -100,44 +90,6 @@ namespace
             std::wstring_view(L"0123456789\u00B9\u00B2\u00B3").find(stem.back()) != std::wstring_view::npos)
             return std::nullopt;
         return fs::path(filename);
-    }
-
-    std::optional<fs::path> AttachmentName(std::string_view disposition)
-    {
-        // Parse each semicolon-delimited parameter, without splitting quoted names.
-        std::optional<std::string_view> filename;
-        bool quoted = false, escaped = false, isParameter = false;
-        size_t start = 0;
-        for (size_t i = 0; i <= disposition.size(); ++i)
-        {
-            const char ch = i == disposition.size() ? ';' : disposition[i];
-            if (escaped)
-                escaped = false;
-            else if (quoted && ch == '\\')
-                escaped = true;
-            else if (ch == '"')
-                quoted = !quoted;
-            else if (!quoted && ch == ';')
-            {
-                const auto param = Trim(disposition.substr(start, i - start));
-                if (isParameter)
-                {
-                    if (const auto eq = param.find('='); eq != std::string_view::npos)
-                    {
-                        auto key = std::string(Trim(param.substr(0, eq)));
-                        std::ranges::transform(key, key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                        if (key == "filename")
-                        {
-                            if (filename) return std::nullopt;
-                            filename = Trim(param.substr(eq + 1));
-                        }
-                    }
-                }
-                isParameter = true;
-                start = i + 1;
-            }
-        }
-        return !quoted && !escaped && filename ? SanitizeAttachmentName(*filename) : std::nullopt;
     }
 
     bool IsWithin(const fs::path& path, const fs::path& root)

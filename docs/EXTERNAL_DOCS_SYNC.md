@@ -26,7 +26,7 @@ Elevated self-update requires an administrator-protected installation on the Win
 
 ## Remote-Configuration.md
 
-Use HTTPS for release and self-update artifact URLs, including mirrors and redirect targets. Browser links such as help, installation error, and emergency URLs accept only absolute HTTP or HTTPS URLs without embedded credentials. Remote Markdown images require HTTPS.
+Use HTTPS for release and self-update artifact URLs, including mirrors and redirect targets. Browser links such as help, installation error, and emergency URLs accept only absolute HTTPS URLs without embedded credentials. Remote Markdown images also require HTTPS.
 
 Supply `downloadSize` and `detectionSize` in bytes. Native x86 clients support values above 4 GiB. If the manifest includes a signed `manifestVersion`, use a monotonically increasing value within each channel. After a version is recorded, omitting it does not reset rollback protection.
 
@@ -46,4 +46,4 @@ An explicit non-empty `--channel` takes precedence. An omitted or `null` `instan
 
 ## Emergency-Feature.md
 
-For interactive updates, the updater opens a configured `emergencyUrl` in the default browser after it accepts the update manifest. Silent updates do not open it. Use an absolute HTTP or HTTPS URL with no embedded credentials; local file paths and custom URI schemes are rejected.
+For interactive updates, the updater opens a configured `emergencyUrl` in the default browser after it accepts the update manifest. Silent updates do not open it. Use an absolute HTTPS URL with no embedded credentials; plain HTTP, local file paths, and custom URI schemes are rejected.
