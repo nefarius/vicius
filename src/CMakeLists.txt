@@ -24,10 +24,16 @@ set_target_properties(neflib PROPERTIES
 )
 if(NEFLIB_DEBUG)
   set_property(TARGET neflib PROPERTY IMPORTED_LOCATION_DEBUG "${NEFLIB_DEBUG}")
-elseif(CMAKE_BUILD_TYPE MATCHES "^[Dd][Ee][Bb][Uu][Gg]$")
-  message(FATAL_ERROR "neflib Debug is not installed; use a triplet that includes Debug libraries.")
-elseif("Debug" IN_LIST CMAKE_CONFIGURATION_TYPES)
-  message(STATUS "neflib Debug is not installed; only non-Debug builds are available with this triplet.")
+else()
+  # CMake can fall back to the Release import for any configuration without
+  # a matching location. Reject Debug before generating such a build.
+  string(TOUPPER "${CMAKE_CONFIGURATION_TYPES};${CMAKE_BUILD_TYPE}" NEFLIB_CONFIGS)
+  if("DEBUG" IN_LIST NEFLIB_CONFIGS)
+    message(FATAL_ERROR
+      "neflib Debug is not installed. Use a triplet with Debug libraries, or "
+      "configure Release only (-DCMAKE_CONFIGURATION_TYPES=Release for multi-config, "
+      "-DCMAKE_BUILD_TYPE=Release for single-config).")
+  endif()
 endif()
 
 # Header files don't *need* to be specified, but it helps some IDEs
