@@ -67,6 +67,7 @@ When a checksum is present it **must** match before the setup is executed.
 When absent:
 - **Relaxed mode** (default): allowed, a warning is logged.
 - **Strict mode** (`--strict-verification` CLI): the setup is rejected.
+  When a checksum is supplied in strict mode, it must use SHA-256.
 
 ---
 
@@ -117,6 +118,9 @@ the signed manifest (Layer 3), rotating it on cert renewal is safe:
 
 Per-release overrides are also supported (add `signature`, `signaturePolicy`,
 `signatureStrategy` inside the release object).
+Remote signature overrides are honored only when the manifest signature was
+verified, local configuration does not take precedence, and strict CLI mode
+is off. A strict configuration pin must contain at least one non-empty value.
 
 ### Certificate renewal runbook
 
@@ -237,8 +241,10 @@ Add a monotonically increasing `manifestVersion` integer to the root of the mani
 }
 ```
 
-Deployed clients persist the highest version seen in the registry and reject
-manifests with a lower value (downgrade / replay attack).
+Deployed clients persist the highest accepted version in the registry for the
+updater identity and channel. After a version is recorded, manifests without a
+version or with a lower version are rejected. An invalid manifest does not
+raise the recorded version.
 
 ---
 
@@ -249,8 +255,10 @@ The self-updater DLL (`dll/dll.cpp`) now:
 1. Downloads the new updater binary to a **temporary file** (not the final path).
 2. Verifies the **checksum** (`--checksum` / `--checksum-alg` CLI args, forwarded
    from the signed manifest via `instance.latestChecksum`).
-3. Verifies the **Authenticode signature** using WinVerifyTrust (revocation checked,
-   no `WTD_LIFETIME_SIGNING_FLAG` — timestamped expired certs remain valid).
+3. Verifies the **Authenticode signature** using WinVerifyTrust and requires
+   the verified publisher subject and issuer organization to match the
+   installed updater. Routine certificate renewal can work without a matching
+   leaf thumbprint, but changes to those identities require a separate migration.
 4. Only on success: atomically swaps the temp file into the final path.
 5. On any failure: restores the original binary from the hidden backup.
 
