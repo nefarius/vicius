@@ -1,5 +1,6 @@
 version: 2
 
+# Update the vcpkg submodule and registry baseline together in a tested PR.
 updates:
   - package-ecosystem: "nuget"
     directory: "/"
@@ -11,9 +12,5 @@ updates:
       interval: "weekly"
   - package-ecosystem: "docker"
     directory: "/examples/server"
-    schedule:
-      interval: "weekly"
-  - package-ecosystem: "gitsubmodule"
-    directory: "/"
     schedule:
       interval: "weekly"
