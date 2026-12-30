@@ -358,6 +358,7 @@ void imgui_md::SPAN_IMG(const MD_SPAN_IMG_DETAIL* d, bool e)
 	// Markdown can nest images in alt text; only render the outermost one.
 	if (m_image_depth++ != 0 || !d || !d->src.text || d->src.size == 0)
 		return;
+	const int image_id = m_next_image_id++;
 
 	const float available = ImGui::GetContentRegionAvail().x;
 	if (available <= 0.0f)
@@ -374,15 +375,30 @@ void imgui_md::SPAN_IMG(const MD_SPAN_IMG_DETAIL* d, bool e)
 		nfo.size.y *= available / nfo.size.x;
 		nfo.size.x = available;
 	}
-	ImGui::Image(nfo.texture_id, nfo.size, nfo.uv0, nfo.uv1, nfo.col_tint, nfo.col_border);
-	if (ImGui::IsItemHovered()) {
-		const auto& target = m_href.empty() ? m_img_href : m_href;
-		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-		if (!m_href.empty())
-			ImGui::SetTooltip("%s", target.c_str());
-		if (ImGui::IsMouseReleased(0))
-			open_url(target);
+	const auto& target = m_href.empty() ? m_img_href : m_href;
+	ImGui::PushID(this);
+	ImGui::PushID(image_id);
+	const bool activated = ImGui::InvisibleButton("##markdown-image", nfo.size, ImGuiButtonFlags_EnableNav);
+	ImGui::PopID();
+	ImGui::PopID();
+	const bool focused = ImGui::GetIO().NavVisible && ImGui::IsItemFocused();
+	const bool hovered = ImGui::IsItemHovered();
+	if (ImGui::IsItemVisible()) {
+		const auto min = ImGui::GetItemRectMin();
+		const auto max = ImGui::GetItemRectMax();
+		auto* draw = ImGui::GetWindowDrawList();
+		draw->AddImage(nfo.texture_id, min, max, nfo.uv0, nfo.uv1, ImGui::GetColorU32(nfo.col_tint));
+		if (focused)
+			draw->AddRect(min, max, ImGui::GetColorU32(ImGuiCol_NavCursor), 0.0f, 2.0f);
+		else if (nfo.col_border.w > 0.0f)
+			draw->AddRect(min, max, ImGui::GetColorU32(nfo.col_border));
 	}
+	if (hovered)
+		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+	if (!m_href.empty() && (hovered || focused))
+		ImGui::SetTooltip("%s", target.c_str());
+	if (activated)
+		open_url(target);
 }
 
 void imgui_md::SPAN_CODE(bool)
@@ -750,6 +766,7 @@ int imgui_md::print(const char* str, const char* str_end)
 	m_is_underline = m_is_strikethrough = m_is_em = m_is_strong = m_is_code = false;
 	m_is_table_header = m_is_table_body = false;
 	m_hlevel = m_image_depth = 0;
+	m_next_image_id = 0;
 	m_table_next_column = 0;
 	m_table_start_x = m_table_cell_indent = 0.0f;
 	m_table_last_pos = ImVec2(0, 0);

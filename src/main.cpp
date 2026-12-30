@@ -713,8 +713,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
     ImGui::CreateContext();
     const auto destroyImGui = sg::make_scope_guard([] { ImGui::DestroyContext(); });
 
-    // disable unused features
+    // Enable keyboard navigation without persisting Dear ImGui settings.
     ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
 

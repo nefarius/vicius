@@ -157,6 +157,7 @@ private:
 
 	std::vector<std::string> m_div_stack;
 	unsigned m_image_depth = 0;
+	int m_next_image_id = 0;
 
 	MD_PARSER m_md;
 };
