@@ -201,7 +201,7 @@ function Invoke-Scenario {
         [string[]]    $ExpectLogNotContains = @(),   # none of these substrings may appear in the log file
         [string[]]    $ExpectLogMatches     = @(),   # each regex must match the log file
         [string[]]    $ExtraArgs            = @(),   # additional CLI tokens (e.g. --strict-verification)
-        [hashtable]   $ExtraEnv             = @(),
+        [hashtable]   $ExtraEnv             = @{},
         [int]         $TimeoutMs            = 60000
     )
 
