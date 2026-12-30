@@ -3,6 +3,7 @@
 #include "SetupPayload.h"
 #include "UpdateTrustPolicy.h"
 #include "WindowsCommandLine.h"
+#include "WindowsVersion.h"
 
 #include <cstdio>
 #include <initializer_list>
@@ -225,6 +226,14 @@ int main()
                 postpone::IsTimestampInPostponeWindow(now - postpone::WindowTicks, now));
     ExpectFalse("future postpone timestamp", postpone::IsTimestampInPostponeWindow(now + 1, now));
     ExpectFalse("future reading does not underflow", postpone::IsTimestampInPostponeWindow(1, 0));
+
+    std::string version = "v2026.08.09.0042";
+    windowsversion::Normalize(version);
+    ExpectTrue("four-part Windows version becomes numeric build metadata", version == "2026.8.9+42");
+    ExpectTrue("revisions compare numerically", windowsversion::CompareRevisions("10", "9") > 0);
+    ExpectTrue("omitted and zero revisions compare equal", windowsversion::CompareRevisions("", "0") == 0);
+    ExpectTrue("nonnumeric metadata does not become a revision", windowsversion::CompareRevisions("12.preview", "1") < 0);
+    ExpectTrue("overflow is not a revision", windowsversion::Revision("18446744073709551616") == 0);
 
     struct Pins
     {

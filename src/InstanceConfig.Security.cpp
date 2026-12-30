@@ -263,61 +263,11 @@ std::expected<void, models::UpdaterFailure> models::InstanceConfig::VerifySetupS
 }
 
 #if defined(NV_MANIFEST_PUBLIC_KEY)
+#include "MinisignEnvelope.h"
+
 namespace
 {
-    constexpr std::size_t kKeyIdSize = 8;
-    constexpr std::size_t kPayloadOffset = 2 + kKeyIdSize;
-    constexpr std::string_view kTrustedCommentPrefix = "trusted comment: ";
-    constexpr std::string_view kUntrustedCommentPrefix = "untrusted comment: ";
     constexpr auto kVersionValueName = L"ManifestVersion";
-
-    struct MinisignSignature
-    {
-        std::array<unsigned char, kPayloadOffset + crypto_sign_BYTES> packet;
-        std::array<unsigned char, crypto_sign_BYTES> globalSignature;
-        std::string_view trustedComment;
-    };
-
-    template <std::size_t Size>
-    bool DecodeMinisignBase64(const std::string_view input, std::array<unsigned char, Size>& output)
-    {
-        if (input.size() != sodium_base64_ENCODED_LEN(Size, sodium_base64_VARIANT_ORIGINAL) - 1)
-            return false;
-        std::size_t length = 0;
-        return sodium_base642bin(output.data(), output.size(), input.data(), input.size(), nullptr,
-                                &length, nullptr, sodium_base64_VARIANT_ORIGINAL) == 0 &&
-               length == output.size();
-    }
-
-    std::expected<MinisignSignature, std::string> ParseMinisigFile(std::string_view sidecar)
-    {
-        if (sidecar.find('\0') != std::string_view::npos)
-            return std::unexpected("Manifest signature file contains a NUL byte");
-
-        std::array<std::string_view, 4> lines;
-        for (std::size_t i = 0; i < lines.size(); ++i)
-        {
-            const auto newline = sidecar.find('\n');
-            if (newline == std::string_view::npos && i != lines.size() - 1)
-                return std::unexpected("Manifest signature file is missing required lines");
-            auto line = sidecar.substr(0, newline);
-            if (newline != std::string_view::npos && line.ends_with('\r'))
-                line.remove_suffix(1);
-            lines[i] = line;
-            sidecar.remove_prefix(newline == std::string_view::npos ? sidecar.size() : newline + 1);
-        }
-        if (!sidecar.empty() || !lines[0].starts_with(kUntrustedCommentPrefix) ||
-            !lines[2].starts_with(kTrustedCommentPrefix) || lines[2].find('\r') != std::string_view::npos)
-            return std::unexpected("Invalid manifest signature file layout");
-
-        MinisignSignature parsed;
-        if (!DecodeMinisignBase64(lines[1], parsed.packet) ||
-            !DecodeMinisignBase64(lines[3], parsed.globalSignature) ||
-            parsed.packet[0] != 'E' || (parsed.packet[1] != 'd' && parsed.packet[1] != 'D'))
-            return std::unexpected("Invalid minisign Ed25519 signature encoding");
-        parsed.trustedComment = lines[2].substr(kTrustedCommentPrefix.size());
-        return parsed;
-    }
 
     std::expected<std::wstring, std::string> CurrentUserSid()
     {
@@ -357,18 +307,18 @@ std::expected<void, std::string> models::InstanceConfig::VerifyManifestSignature
     if (sodium_init() < 0)
         return std::unexpected("Failed to initialize libsodium");
 
-    std::array<unsigned char, kPayloadOffset + crypto_sign_PUBLICKEYBYTES> key;
-    if (!DecodeMinisignBase64(NV_MANIFEST_PUBLIC_KEY, key) || key[0] != 'E' || key[1] != 'd')
+    minisign::PublicKeyPacket key;
+    if (!minisign::DecodeMinisignBase64(NV_MANIFEST_PUBLIC_KEY, key) || key[0] != 'E' || key[1] != 'd')
         return std::unexpected("Invalid compiled-in manifest public key (NV_MANIFEST_PUBLIC_KEY)");
 
-    const auto signature = ParseMinisigFile(minisigBody);
+    const auto signature = minisign::ParseMinisigFile(minisigBody);
     if (!signature)
         return std::unexpected(signature.error());
-    if (sodium_memcmp(signature->packet.data() + 2, key.data() + 2, kKeyIdSize) != 0)
+    if (!minisign::KeyIdMatches(*signature, key))
         return std::unexpected("Manifest signature key ID does not match the compiled-in public key");
 
-    const auto* publicKey = key.data() + kPayloadOffset;
-    const auto* fileSignature = signature->packet.data() + kPayloadOffset;
+    const auto* publicKey = key.data() + minisign::kPayloadOffset;
+    const auto* fileSignature = signature->packet.data() + minisign::kPayloadOffset;
     const auto* message = reinterpret_cast<const unsigned char*>(manifestBody.data());
     auto messageLength = manifestBody.size();
     std::array<unsigned char, crypto_generichash_BYTES_MAX> digest;
