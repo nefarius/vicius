@@ -325,6 +325,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR szCmdLine,
             {
                 // TODO: better fallback action?
 
+                // Machine-wide logon skips task recreation, so a leftover HKLM Run
+                // entry would not heal a missing task on the next sign-in.
+                if (registrationScope == registration::RegistrationScope::Machine &&
+                    !cmdl[ {NV_CLI_NO_AUTOSTART} ])
+                {
+                    if (const auto rollback = cfg.RemoveAutostart(registrationScope); !rollback)
+                    {
+                        spdlog::error("Failed to roll back machine-wide autostart after task creation failed: {}",
+                                      rollback.error());
+                    }
+                }
+
                 spdlog::critical("Failed to (re-)create Scheduled Task: {}", taskRet.error());
                 cfg.TryDisplayErrorDialog("Failed to create scheduled task", taskRet.error());
                 return NV_E_SCHEDULED_TASK;
