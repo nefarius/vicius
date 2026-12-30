@@ -1,45 +1,45 @@
 ---
-description: Reminds to update the external docs (nefarius/docs.nefarius.at, docs/projects/Vicius/) whenever user-facing behavior, config schema, CLI flags, or exit codes change. Auto-attaches on user-facing source files.
-globs: src/Common.h,src/main.cpp,src/CustomizeMe.h,src/models/**,src/InstanceConfig*.cpp,src/ui.cpp,src/UI.h,src/markdown.cpp,abstractions/src/Models/**
+description: Keeps external docs (nefarius/docs.nefarius.at, docs/projects/Vicius/) in sync via companion PRs whenever user-facing behavior, config schema, CLI flags, or exit codes change. Auto-attaches on user-facing source files.
+globs: src/Common.h,src/main.cpp,src/CustomizeMe.h,src/RegistrationScope.h,src/models/**,src/InstanceConfig*.cpp,src/ui.cpp,src/UI.h,src/markdown.cpp,abstractions/src/Models/**
 alwaysApply: false
 ---
 
 # Vicius Docs Sync
 
-The external docs live at **`nefarius/docs.nefarius.at`** → `docs/projects/Vicius/*.md`, published at <https://docs.nefarius.at/projects/Vicius/>.
+The external docs live at **`nefarius/docs.nefarius.at`** → `docs/projects/Vicius/*.md`, published at <https://docs.nefarius.at/projects/Vicius/>. `docs.nefarius.at` is the single source of truth; do not keep a duplicate scratchpad file in `vicius`.
 
 ## When to update
 
-Propose a doc update whenever a change is **user-facing**:
+Update the docs whenever a change is **user-facing**:
 
 - New/removed/renamed CLI flag (`NV_CLI_*`)
-- New/changed/removed app exit code (`NV_E_*`)
+- New/changed/removed app exit code (`NV_E_*`, `NV_S_*`)
 - New/changed field in the remote or local JSON config schema
 - New/changed default behavior visible to the operator or end user
-- New feature area (emergency, ZIP, signature, busy detection, templates, …)
+- New feature area (machine-wide registration, emergency, ZIP, signature, busy detection, templates, …)
 - UI-visible behavioral change
 
 Pure internal refactors, code-style changes, or build-system tweaks do **not** require a doc update.
 
-## Delivery (guidance-only)
-
-Do **not** clone or push to the docs repo. Instead:
+## Delivery (companion PR)
 
 1. Identify which page(s) are affected (see mapping below).
-2. Fetch the current content from `https://raw.githubusercontent.com/nefarius/docs.nefarius.at/master/docs/projects/Vicius/<Page>.md` if you need context.
-3. Output a concrete proposed markdown snippet or diff the maintainer can paste into that file.
+2. Check whether the sibling checkout `../docs.nefarius.at` exists locally:
+   - **When `../docs.nefarius.at` is available:** follow its `.cursor/rules/` (`feature-branch-required.mdc`, `docs-content.mdc`). Branch off up-to-date `master` (`feat/…` or `fix/…`), edit the affected `docs/projects/Vicius/<Page>.md` files, verify with a clean strict Zensical build (`docker compose down --volumes && docker compose run --rm zensical build --strict`), and open a ready companion PR in `nefarius/docs.nefarius.at` cross-linking the `vicius` PR. Never commit directly to `master` and never merge the docs PR automatically.
+   - **When `../docs.nefarius.at` is not present locally** (for example in an isolated or cloud workspace): fetch `https://raw.githubusercontent.com/nefarius/docs.nefarius.at/master/docs/projects/Vicius/<Page>.md` for context and include concrete proposed markdown diffs in the PR description or response instead of adding a staging file to `vicius`.
+3. Cross-link the `vicius` PR and the companion `docs.nefarius.at` PR so they can be merged together.
 
 ## Source → docs-page mapping
 
 | Source area | Files | Docs page |
 |---|---|---|
-| CLI flags & server URL default | `src/Common.h` (`NV_CLI_*`), `src/main.cpp`, `src/CustomizeMe.h` | `Command-Line-Arguments.md`, `Server-Discovery.md` |
-| App exit codes | `src/Common.h` (`NV_E_*`) | `Exit-Codes.md` |
+| CLI flags, registration scope & server URL default | `src/Common.h` (`NV_CLI_*`), `src/main.cpp`, `src/CustomizeMe.h`, `src/RegistrationScope.h`, `src/InstanceConfig.TaskScheduler.cpp` | `Command-Line-Arguments.md`, `Server-Discovery.md` |
+| App exit codes | `src/Common.h` (`NV_E_*`, `NV_S_*`) | `Exit-Codes.md` |
 | Setup/installer exit-code handling | `src/models/` (`ExitCodeCheck`), `src/InstanceConfig.Setup.cpp` | `Setup-Exit-Codes.md` |
 | Remote config schema | `src/models/SharedConfig.hpp`, `MergedConfig.hpp`, `UpdateResponse.hpp`, `UpdateRelease.hpp`, `UpdateConfig.hpp` | `Remote-Configuration.md` |
 | Local config / INI | `src/models/InstanceConfig.hpp`, `src/InstanceConfig.cpp` | `Local-Configuration.md` |
 | Product detection | `src/models/ProductDetection.hpp` | `Product-Detection.md` |
-| Signature verification | `src/models/SignatureValidation.hpp`, `src/NAuthenticode.cpp`, `src/InstanceConfig.Security.cpp` | `Signature-Verification.md` |
+| Signature verification & elevated self-update path policy | `src/models/SignatureValidation.hpp`, `src/NAuthenticode.cpp`, `src/InstanceConfig.Security.cpp`, `src/InstanceConfig.Updater.cpp` | `Signature-Verification.md` |
 | Download integrity / checksums | `src/Crypto.cpp`, `src/InstanceConfig.Download.cpp` | `Download-Integrity.md` |
 | Terminate-before-update / busy detection | `src/models/ProductBusyDetection.hpp`, `src/InstanceConfig.ProductInUse.cpp` | `Terminate-Process-before-Update.md` |
 | ZIP extraction | `src/models/DownloadLocationConfig.h` | `ZIP-Archives.md` |
