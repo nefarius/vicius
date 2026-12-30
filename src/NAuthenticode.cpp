@@ -20,7 +20,7 @@ namespace
         ~ScopedWinTrustState() noexcept
         {
             trust_.dwStateAction = WTD_STATEACTION_CLOSE;
-            WinVerifyTrust(INVALID_HANDLE_VALUE, &action_, &trust_);
+            WinVerifyTrust(reinterpret_cast<HWND>(INVALID_HANDLE_VALUE), &action_, &trust_);
         }
 
         ScopedWinTrustState(const ScopedWinTrustState&) = delete;
@@ -29,7 +29,7 @@ namespace
         [[nodiscard]] LONG Verify() noexcept
         {
             trust_.dwStateAction = WTD_STATEACTION_VERIFY;
-            return WinVerifyTrust(INVALID_HANDLE_VALUE, &action_, &trust_);
+            return WinVerifyTrust(reinterpret_cast<HWND>(INVALID_HANDLE_VALUE), &action_, &trust_);
         }
 
     private:

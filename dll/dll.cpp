@@ -173,7 +173,7 @@ namespace
             if (data.hWVTStateData)
             {
                 data.dwStateAction = WTD_STATEACTION_CLOSE;
-                WinVerifyTrust(INVALID_HANDLE_VALUE, &policy, &data);
+                WinVerifyTrust(reinterpret_cast<HWND>(INVALID_HANDLE_VALUE), &policy, &data);
             }
         }
     };
@@ -203,7 +203,7 @@ namespace
         // Keep timestamped signatures valid beyond the signing certificate's lifetime.
         trust.data.dwProvFlags = WTD_REVOCATION_CHECK_CHAIN | WTD_DISABLE_MD2_MD4;
 
-        const LONG status = WinVerifyTrust(INVALID_HANDLE_VALUE, &trust.policy, &trust.data);
+        const LONG status = WinVerifyTrust(reinterpret_cast<HWND>(INVALID_HANDLE_VALUE), &trust.policy, &trust.data);
         if (status != ERROR_SUCCESS)
             return std::unexpected(std::format("WinVerifyTrust failed (status=0x{:08X})", static_cast<DWORD>(status)));
 
